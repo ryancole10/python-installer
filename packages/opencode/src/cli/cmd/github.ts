@@ -154,6 +154,13 @@ type RepoEvent = (typeof REPO_EVENTS)[number]
 
 export { parseGitHubRemote }
 
+// Like parseGitHubRemote but matches any host (for GHES support)
+export function parseGitRemote(url: string): { host: string; owner: string; repo: string } | null {
+  const match = url.match(/^(?:(?:https?|ssh):\/\/)?(?:git@)?([^/:]+)[:/]([^/]+)\/([^/]+?)(?:\.git)?$/)
+  if (!match) return null
+  return { host: match[1], owner: match[2], repo: match[3] }
+}
+
 function getGitHubURLs() {
   const serverUrl = (process.env.GITHUB_SERVER_URL || "https://github.com").replace(/\/+$/, "")
   const apiUrl = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "")
