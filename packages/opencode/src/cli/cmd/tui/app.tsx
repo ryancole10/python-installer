@@ -131,7 +131,7 @@ function rendererConfig(_config: TuiConfig.Resolved): CliRendererConfig {
     targetFps: 60,
     gatherStats: false,
     exitOnCtrlC: false,
-    useKittyKeyboard: {},
+    useKittyKeyboard: process.env.TERM_PROGRAM === "vscode" ? (false as any) : {},
     autoFocus: false,
     openConsoleOnError: false,
     useMouse: mouseEnabled,
