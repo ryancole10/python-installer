@@ -1002,6 +1002,48 @@ Nested command template`,
   })
 })
 
+test("loads commands from .agents/commands", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      const commandsDir = path.join(dir, ".agents", "commands")
+      await fs.mkdir(path.join(commandsDir, "nested"), { recursive: true })
+
+      await Filesystem.write(
+        path.join(commandsDir, "hello.md"),
+        `---
+description: Test command
+---
+Hello from agents commands`,
+      )
+
+      await Filesystem.write(
+        path.join(commandsDir, "nested", "child.md"),
+        `---
+description: Nested command
+---
+Nested command template`,
+      )
+    },
+  })
+
+  await withTestInstance({
+    directory: tmp.path,
+    fn: async (ctx) => {
+      const config = await load(ctx)
+
+      expect(config.command?.["hello"]).toEqual({
+        description: "Test command",
+        template: "Hello from agents commands",
+      })
+
+      expect(config.command?.["nested/child"]).toEqual({
+        description: "Nested command",
+        template: "Nested command template",
+      })
+    },
+  })
+})
+
 test("updates config and writes to file", async () => {
   await using tmp = await tmpdir()
   await withTestInstance({
