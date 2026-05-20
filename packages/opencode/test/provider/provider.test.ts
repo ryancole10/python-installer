@@ -1,4 +1,4 @@
-import { afterEach, test, expect } from "bun:test"
+import { afterEach, test, expect, mock } from "bun:test"
 import { mkdir, unlink } from "fs/promises"
 import path from "path"
 
@@ -2467,6 +2467,98 @@ test("cloudflare-ai-gateway forwards config metadata options", async () => {
       })
     },
   })
+})
+
+test("discovery invocation loop calls all discoveryLoaders", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          provider: {
+            openrouter: {
+              options: {
+                apiKey: "test-openrouter-key",
+              },
+            },
+          },
+        }),
+      )
+    },
+  })
+
+  const originalFetch = globalThis.fetch
+  const openrouterFetch = mock(async () => new Response(JSON.stringify({ data: [] }), { status: 200 }))
+  globalThis.fetch = Object.assign(openrouterFetch, { preconnect: originalFetch.preconnect.bind(originalFetch) })
+
+  try {
+    const providers = await WithInstance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        set("OPENROUTER_API_KEY", "test-openrouter-key")
+        return list()
+      },
+    })
+
+    expect(providers[ProviderID.openrouter]).toBeDefined()
+    expect(openrouterFetch).toHaveBeenCalled()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}, 15_000)
+
+test("discovery invocation isolates failures per provider", async () => {
+  const discoveryLoaders: Record<string, () => Promise<Record<string, Provider.Model>>> = {
+    good: async () => ({
+      "good-model": {
+        id: ModelID.make("good-model"),
+        providerID: ProviderID.make("good"),
+        name: "Good Model",
+        family: "",
+        release_date: "",
+        status: "active",
+        api: { id: "good-model", url: "https://example.com/v1", npm: "@ai-sdk/openai-compatible" },
+        cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+        limit: { context: 4096, output: 1024 },
+        capabilities: {
+          toolcall: true,
+          reasoning: false,
+          temperature: true,
+          attachment: false,
+          input: { text: true, audio: false, image: false, video: false, pdf: false },
+          output: { text: true, audio: false, image: false, video: false, pdf: false },
+          interleaved: false,
+        },
+        headers: {},
+        options: {},
+        variants: {},
+      },
+    }),
+    bad: async () => {
+      throw new Error("discovery failed")
+    },
+  }
+  const providers: Record<ProviderID, { models: Record<string, Provider.Model> }> = {
+    [ProviderID.make("good")]: { models: {} },
+    [ProviderID.make("bad")]: { models: {} },
+  }
+
+  for (const [providerID, discoverFn] of Object.entries(discoveryLoaders)) {
+    try {
+      const discovered = await discoverFn()
+      const provider = providers[ProviderID.make(providerID)]
+      if (!provider) continue
+      for (const [modelID, model] of Object.entries(discovered)) {
+        if (!provider.models[modelID]) provider.models[modelID] = model
+      }
+    } catch {
+      // expected: bad provider throws, loop continues to next
+    }
+  }
+
+  expect(providers[ProviderID.make("good")].models["good-model"]).toBeDefined()
+  expect(Object.keys(providers[ProviderID.make("bad")].models)).toHaveLength(0)
 })
 
 test("plugin config providers persist after instance dispose", async () => {

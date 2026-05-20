@@ -417,9 +417,98 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           },
         },
       }),
-    openrouter: () =>
+    openrouter: (input) =>
       Effect.succeed({
         autoload: false,
+        async discoverModels(): Promise<Record<string, Model>> {
+          log.info("OpenRouter model discovery starting")
+          try {
+            const controller = new AbortController()
+            const timeout = setTimeout(() => controller.abort(), 10_000)
+            const response = await fetch("https://openrouter.ai/api/v1/models", {
+              headers: { "User-Agent": `opencode/${InstallationVersion}` },
+              signal: controller.signal,
+            })
+            clearTimeout(timeout)
+            if (!response.ok) {
+              log.warn("OpenRouter model discovery failed: HTTP " + response.status)
+              return {}
+            }
+            const body = (await response.json()) as {
+              data: Array<{
+                id: string
+                name?: string
+                pricing?: { prompt?: string; completion?: string }
+                context_length?: number
+                architecture?: { input_modalities?: string[]; output_modalities?: string[] }
+                supported_parameters?: string[]
+                top_provider?: { max_completion_tokens?: number }
+              }>
+            }
+            if (!body.data || !Array.isArray(body.data)) {
+              log.warn("OpenRouter model discovery: unexpected response shape")
+              return {}
+            }
+            const models: Record<string, Model> = {}
+            for (const m of body.data) {
+              if (!input.models[m.id]) {
+                const params = m.supported_parameters ?? []
+                const inputModalities = m.architecture?.input_modalities ?? []
+                const outputModalities = m.architecture?.output_modalities ?? []
+                models[m.id] = {
+                  id: ModelID.make(m.id),
+                  providerID: ProviderID.make("openrouter"),
+                  name: m.name ?? m.id,
+                  family: "",
+                  release_date: "",
+                  status: "active",
+                  api: { id: m.id, url: "https://openrouter.ai/api/v1", npm: "@openrouter/ai-sdk-provider" },
+                  cost: {
+                    input: parseFloat(m.pricing?.prompt ?? "0") || 0,
+                    output: parseFloat(m.pricing?.completion ?? "0") || 0,
+                    cache: { read: 0, write: 0 },
+                  },
+                  limit: {
+                    context: m.context_length ?? 4096,
+                    output: m.top_provider?.max_completion_tokens ?? 0,
+                  },
+                  capabilities: {
+                    toolcall: params.includes("tools") || params.includes("tool_choice"),
+                    reasoning: params.includes("reasoning") || params.includes("include_reasoning"),
+                    temperature: params.includes("temperature"),
+                    attachment: inputModalities.some((mod) => mod !== "text"),
+                    input: {
+                      text: true,
+                      audio: false,
+                      image: inputModalities.includes("image"),
+                      video: inputModalities.includes("video"),
+                      pdf: inputModalities.includes("pdf"),
+                    },
+                    output: {
+                      text: true,
+                      audio: false,
+                      image: outputModalities.includes("image"),
+                      video: false,
+                      pdf: false,
+                    },
+                    interleaved: false,
+                  },
+                  headers: {},
+                  options: {},
+                  variants: {},
+                }
+              }
+            }
+            log.info("OpenRouter model discovery complete", {
+              count: Object.keys(models).length,
+              models: Object.keys(models),
+            })
+            return models
+          } catch (cause) {
+            log.warn("OpenRouter model discovery failed", { cause })
+            return {}
+          }
+        },
         options: {
           headers: {
             "HTTP-Referer": "https://opencode.ai/",
@@ -1425,20 +1514,18 @@ export const layer = Layer.effect(
           mergeProvider(providerID, partial)
         }
 
-        const gitlab = ProviderID.make("gitlab")
-        if (discoveryLoaders[gitlab] && providers[gitlab] && isProviderAllowed(gitlab)) {
-          yield* Effect.promise(async () => {
-            try {
-              const discovered = await discoveryLoaders[gitlab]()
-              for (const [modelID, model] of Object.entries(discovered)) {
-                if (!providers[gitlab].models[modelID]) {
-                  providers[gitlab].models[modelID] = model
-                }
-              }
-            } catch (e) {
-              log.warn("state discovery error", { id: "gitlab", error: e })
+        for (const [providerID, discoverFn] of Object.entries(discoveryLoaders)) {
+          try {
+            const discovered = yield* Effect.promise(() => discoverFn())
+            const provider = providers[ProviderID.make(providerID)]
+            if (!provider) continue
+            for (const [modelID, model] of Object.entries(discovered)) {
+              if (!provider.models[modelID]) provider.models[modelID] = model
             }
-          })
+            log.info(`Discovered ${Object.keys(discovered).length} models for ${providerID}`)
+          } catch (cause) {
+            log.warn(`Model discovery failed for ${providerID}`, { cause })
+          }
         }
 
         for (const [id, provider] of Object.entries(providers)) {
