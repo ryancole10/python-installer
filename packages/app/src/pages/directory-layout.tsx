@@ -2,11 +2,13 @@ import { DataProvider } from "@opencode-ai/ui/context"
 import { showToast } from "@opencode-ai/ui/toast"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import { useLocation, useNavigate, useParams } from "@solidjs/router"
-import { createEffect, createMemo, createResource, type ParentProps, Show } from "solid-js"
+import { createEffect, createMemo, createResource, type ParentProps, Show, untrack } from "solid-js"
 import { useLanguage } from "@/context/language"
 import { LocalProvider } from "@/context/local"
 import { SDKProvider } from "@/context/sdk"
 import { SyncProvider, useSync } from "@/context/sync"
+import { useLayout } from "@/context/layout"
+import { useServer } from "@/context/server"
 import { decode64 } from "@/utils/base64"
 import { Schema } from "effect"
 
@@ -54,11 +56,22 @@ export default function Layout(props: ParentProps) {
   const params = useParams()
   const language = useLanguage()
   const navigate = useNavigate()
+  const layout = useLayout()
+  const server = useServer()
   let invalid = ""
 
   const resolved = createMemo(() => {
     if (!params.dir) return ""
     return decodeDirectory(params.dir) ?? ""
+  })
+
+  createEffect(() => {
+    const dir = resolved()
+    if (!dir) return
+    untrack(() => {
+      layout.projects.open(dir)
+      server.projects.touch(dir)
+    })
   })
 
   createEffect(() => {
