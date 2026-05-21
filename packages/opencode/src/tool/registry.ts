@@ -13,7 +13,7 @@ import { WebFetchTool } from "./webfetch"
 import { WriteTool } from "./write"
 import { InvalidTool } from "./invalid"
 import { SkillTool } from "./skill"
-import { CreateGoalTool, UpdateGoalTool } from "./goal"
+import { CreateGoalTool, GetGoalTool, UpdateGoalTool } from "./goal"
 import * as Tool from "./tool"
 import { Config } from "@/config/config"
 import { type ToolContext as PluginToolContext, type ToolDefinition } from "@opencode-ai/plugin"
@@ -141,6 +141,7 @@ export const layer: Layer.Layer<
     const agent = yield* Agent.Service
     const createGoalDefPrep = yield* CreateGoalTool.pipe(Effect.flatMap(Tool.init))
     const updateGoalDefPrep = yield* UpdateGoalTool.pipe(Effect.flatMap(Tool.init))
+    const getGoalDefPrep = yield* GetGoalTool.pipe(Effect.flatMap(Tool.init))
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("ToolRegistry.state")(function* (ctx) {
@@ -273,7 +274,7 @@ export const layer: Layer.Layer<
             tool.patch,
             ...(flags.experimentalLspTool ? [tool.lsp] : []),
             ...(flags.experimentalPlanMode && flags.client === "cli" ? [tool.plan] : []),
-            ...(cfg.experimental?.goals ? [createGoalDefPrep, updateGoalDefPrep] : []),
+            ...(cfg.experimental?.goals ? [createGoalDefPrep, updateGoalDefPrep, getGoalDefPrep] : []),
           ],
           task: tool.task,
           read: tool.read,

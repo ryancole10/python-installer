@@ -13,7 +13,7 @@ type PartData = Omit<MessageV2.Part, "id" | "sessionID" | "messageID">
 type InfoData<T extends MessageV2.Info = MessageV2.Info> = T extends unknown ? Omit<T, "id" | "sessionID"> : never
 type SessionMessageData = Omit<(typeof SessionMessage.Message)["Encoded"], "type" | "id">
 
-export type GoalStatus = "active" | "complete" | "blocked" | "budget_limited" | "iteration_limit_reached"
+export type GoalStatus = "active" | "paused" | "blocked" | "usage_limited" | "budget_limited" | "complete"
 
 export const SessionTable = sqliteTable(
   "session",
@@ -143,12 +143,13 @@ export const GoalTable = sqliteTable("goal", {
     .$type<SessionID>()
     .primaryKey()
     .references(() => SessionTable.id, { onDelete: "cascade" }),
+  goal_id: text().notNull(),
   objective: text().notNull(),
   status: text().notNull().$type<GoalStatus>(),
   token_budget: integer(),
   tokens_used: integer().notNull().default(0),
+  time_used_seconds: integer().notNull().default(0),
   iteration_count: integer().notNull().default(0),
   time_created: integer().notNull(),
   time_updated: integer().notNull(),
 })
-

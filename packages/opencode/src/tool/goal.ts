@@ -98,3 +98,39 @@ Call with status "blocked" if the same blocking condition repeats for 3 consecut
     }
   }),
 )
+
+export const GetGoalTool = Tool.define(
+  "get_goal",
+  Effect.gen(function* () {
+    return {
+      description: "Get the current goal for this session, or null if none is set.",
+      parameters: Schema.Struct({}),
+      execute: ((_params: {}, ctx) =>
+        Effect.gen(function* () {
+          const configSvc = yield* Config.Service
+          const cfg = yield* configSvc.get()
+          if (!goalsEnabled(cfg)) {
+            return { title: "Feature disabled", output: "Goals are not enabled. Set experimental.goals in your config.", metadata: {} }
+          }
+          const goalSvc = yield* SessionGoal.Service
+          const goal = yield* goalSvc.get(ctx.sessionID)
+          if (!goal) {
+            return { title: "No goal", output: "No active goal for this session.", metadata: {} }
+          }
+          const budgetInfo = goal.tokenBudget !== undefined
+            ? `Tokens: ${goal.tokensUsed} / ${goal.tokenBudget}`
+            : `Tokens: ${goal.tokensUsed}`
+          return {
+            title: `Goal: ${goal.objective}`,
+            output: [
+              `Objective: ${goal.objective}`,
+              `Status: ${goal.status}`,
+              budgetInfo,
+              `Iterations: ${goal.iterationCount}`,
+            ].join("\n"),
+            metadata: {},
+          }
+        })) as Tool.Def<Schema.Struct<{}>, {}>["execute"],
+    }
+  }),
+)
