@@ -1,0 +1,4 @@
+I want you to achieve this goal: $ARGUMENTS
+
+You have create_goal and update_goal tools available to manage goal status.
+Work autonomously on this goal across multiple turns.

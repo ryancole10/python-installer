@@ -60,6 +60,7 @@ import * as Database from "@/storage/db"
 import { SessionTable } from "./session.sql"
 import { referencePromptMetadata, referenceTextPart } from "./prompt/reference"
 import { SessionReminders } from "./reminders"
+import { SessionGoal } from "./goal"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 
@@ -1237,7 +1238,7 @@ export const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
-    const runLoop: (sessionID: SessionID) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.run")(
+    const runLoop: (sessionID: SessionID) => Effect.Effect<MessageV2.WithParts, never, SessionGoal.Service | Config.Service> = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID) {
         const ctx = yield* InstanceState.context
         const slog = elog.with({ sessionID })
@@ -1473,7 +1474,52 @@ export const layer = Layer.effect(
             Effect.ensuring(instruction.clear(handle.message.id)),
             Effect.onInterrupt(() => finalizeInterruptedAssistant),
           )
-          if (outcome === "break") break
+          // Track token usage for active goals on every LLM turn
+          const goalSvc = yield* SessionGoal.Service
+          const configSvc = yield* Config.Service
+          const cfg = yield* configSvc.get()
+          if (cfg.experimental?.goals === true) {
+            const goal = yield* goalSvc.get(sessionID)
+            if (goal) {
+              const t = handle.message.tokens
+              const tokensDelta = t ? (t.total ?? t.input + t.output + t.reasoning + t.cache.read + t.cache.write) : 0
+              yield* goalSvc.accountUsage(sessionID, tokensDelta)
+            }
+          }
+          if (outcome === "break") {
+            if (cfg.experimental?.goals === true) {
+              const goal = yield* goalSvc.get(sessionID)
+              if (goal && goalSvc.isGoalContinueNeeded(goal)) {
+                yield* goalSvc.incrementIteration(sessionID)
+                const updatedGoal = yield* goalSvc.get(sessionID)
+                if (updatedGoal && goalSvc.isGoalContinueNeeded(updatedGoal)) {
+                  const contPrompt = updatedGoal.status === "budget_limited"
+                    ? goalSvc.getBudgetLimitPrompt(updatedGoal)
+                    : goalSvc.getContinuationPrompt(updatedGoal)
+                  const msgId = MessageID.ascending()
+                  const contMsg: MessageV2.User = {
+                    id: msgId,
+                    role: "user",
+                    sessionID,
+                    time: { created: Date.now() },
+                    agent: lastUser.agent,
+                    model: lastUser.model,
+                  }
+                  yield* sessions.updateMessage(contMsg)
+                  yield* sessions.updatePart({
+                    id: PartID.ascending(),
+                    messageID: msgId,
+                    sessionID,
+                    type: "text",
+                    text: contPrompt,
+                    synthetic: true,
+                  } satisfies MessageV2.TextPart)
+                  continue
+                }
+              }
+            }
+            break
+          }
           continue
         }
 
@@ -1485,7 +1531,15 @@ export const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
-      return yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
+      return yield* state.ensureRunning(
+        input.sessionID,
+        lastAssistant(input.sessionID),
+        // runLoop requires SessionGoal.Service | Config.Service, but ensureRunning
+        // expects R = never. Both services are provided by AppLayer at runtime, so
+        // the cast is safe. Widen loop's R to include those services is not viable
+        // because task.ts forks the loop effect (forkIn requires R = never).
+        runLoop(input.sessionID) as Effect.Effect<MessageV2.WithParts>,
+      )
     })
 
     const shell: (input: ShellInput) => Effect.Effect<MessageV2.WithParts, Session.BusyError> = Effect.fn(
