@@ -45,9 +45,12 @@ import { type FollowupDraft, sendFollowupDraft } from "@/components/prompt-input
 import { createSessionComposerState, SessionComposerRegion } from "@/pages/session/composer"
 import {
   createOpenReviewFile,
+  createVcsRefreshManager,
   createSessionTabs,
   createSizing,
   focusTerminalById,
+  isGitHeadPath,
+  isGitMetadataPath,
   shouldFocusTerminalOnKeyDown,
 } from "@/pages/session/helpers"
 import { MessageTimeline } from "@/pages/session/message-timeline"
@@ -454,8 +457,9 @@ export default function Page() {
   const vcsMode = createMemo<VcsMode | undefined>(() => {
     if (store.changes === "git" || store.changes === "branch") return store.changes
   })
+  const vcsQueryPrefix = createMemo(() => ["session-vcs", sdk.directory] as const)
   const vcsKey = createMemo(
-    () => ["session-vcs", sdk.directory, sync.data.vcs?.branch ?? "", sync.data.vcs?.default_branch ?? ""] as const,
+    () => [...vcsQueryPrefix(), sync.data.vcs?.branch ?? "", sync.data.vcs?.default_branch ?? ""] as const,
   )
   const vcsQuery = createQuery(() => {
     const mode = vcsMode()
@@ -478,7 +482,14 @@ export default function Page() {
         : skipToken,
     }
   })
-  const refreshVcs = () => void queryClient.invalidateQueries({ queryKey: vcsKey() })
+  const watcherRefreshVcs = createVcsRefreshManager({
+    key: vcsQueryPrefix,
+    refresh: (queryKey) => queryClient.invalidateQueries({ queryKey }),
+    cleanup: (queryKey) => queryClient.removeQueries({ queryKey }),
+    wait: 100,
+  })
+  createEffect(on(vcsQueryPrefix, watcherRefreshVcs.sync, { defer: true }))
+  const scheduleVcsRefresh = () => watcherRefreshVcs.schedule()
   const reviewDiffs = () => {
     if (store.changes === "git" || store.changes === "branch")
       // avoids suspense
@@ -712,14 +723,19 @@ export default function Page() {
   )
 
   const stopVcs = sdk.event.listen((evt) => {
+    if (evt.details.type === "vcs.branch.updated") {
+      scheduleVcsRefresh()
+      return
+    }
     if (evt.details.type !== "file.watcher.updated") return
     const props =
       typeof evt.details.properties === "object" && evt.details.properties
         ? (evt.details.properties as Record<string, unknown>)
         : undefined
     const file = typeof props?.file === "string" ? props.file : undefined
-    if (!file || file.startsWith(".git/")) return
-    refreshVcs()
+    if (!file) return
+    if (isGitMetadataPath(file) && !isGitHeadPath(file)) return
+    scheduleVcsRefresh()
   })
   onCleanup(stopVcs)
 
@@ -857,7 +873,7 @@ export default function Page() {
       () => sync.data.session_status[params.id ?? ""]?.type,
       (next, prev) => {
         if (next !== "idle" || prev === undefined || prev === "idle") return
-        refreshVcs()
+        scheduleVcsRefresh()
       },
       { defer: true },
     ),
