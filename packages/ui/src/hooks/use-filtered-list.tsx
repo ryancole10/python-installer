@@ -29,16 +29,41 @@ export function useFilteredList<T>(props: FilteredListProps<T>) {
     }),
     async ({ filter, items }) => {
       const query = filter ?? ""
-      const needle = query.toLowerCase()
+      const needle = query.normalize("NFC").toLowerCase()
       const all = (await Promise.resolve(items)) || []
       const result = pipe(
         all,
         (x) => {
           if (!needle) return x
           if (!props.filterKeys && Array.isArray(x) && x.every((e) => typeof e === "string")) {
-            return fuzzysort.go(needle, x).map((x) => x.target) as T[]
+            return fuzzysort
+              .go(
+                needle,
+                x.map((target) => ({ target, search: target.normalize("NFC") })),
+                { key: "search" },
+              )
+              .map((x) => x.obj.target) as T[]
           }
-          return fuzzysort.go(needle, x, { keys: props.filterKeys! }).map((x) => x.obj)
+          if (!props.filterKeys) return x
+
+          // Normalize the values referenced by `filterKeys` to NFC so the comparison
+          // sees the same Unicode form as the (already NFC) needle. Without this,
+          // fuzzysort reads raw item strings and an NFD path returned by file search
+          // never matches an NFC query typed via an IME.
+          const keys = props.filterKeys!.map((path) => {
+            const segments = path.includes(".") ? path.split(".") : undefined
+            return (item: T) => {
+              const raw = segments
+                ? segments.reduce<unknown>(
+                    (acc, seg) => (acc == null ? acc : (acc as Record<string, unknown>)[seg]),
+                    item,
+                  )
+                : (item as Record<string, unknown>)[path]
+              if (typeof raw === "string") return raw.normalize("NFC")
+              return raw == null ? "" : String(raw)
+            }
+          })
+          return fuzzysort.go(needle, x, { keys }).map((x) => x.obj)
         },
         groupBy((x) => (props.groupBy ? props.groupBy(x) : "")),
         entries(),
@@ -83,7 +108,9 @@ export function useFilteredList<T>(props: FilteredListProps<T>) {
   }
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key === "Enter" && !event.isComposing) {
+    if (event.isComposing || event.keyCode === 229) return
+
+    if (event.key === "Enter") {
       event.preventDefault()
       const selectedIndex = flat().findIndex((x) => props.key(x) === list.active())
       const selected = flat()[selectedIndex]
