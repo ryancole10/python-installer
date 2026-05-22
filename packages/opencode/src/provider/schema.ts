@@ -20,6 +20,7 @@ export const ProviderID = providerIdSchema.pipe(
     openrouter: schema.make("openrouter"),
     mistral: schema.make("mistral"),
     gitlab: schema.make("gitlab"),
+    kiro: schema.make("kiro"),
   })),
 )
 

@@ -418,6 +418,10 @@ export const getUsage = (input: { model: Provider.Model; usage: Usage; metadata?
     },
   }
 
+  // Kiro ACP provider reports credits directly via providerMetadata
+  const credits = input.metadata?.["kiro"]?.["credits"]
+  if (typeof credits === "number" && credits > 0) return { cost: credits, tokens }
+
   const contextTokens = inputTokens
   const costInfo =
     input.model.cost?.tiers

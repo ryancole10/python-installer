@@ -52,6 +52,8 @@ import { applyPatch } from "diff"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { ShellID } from "@/tool/shell/id"
 
+const CREDIT_PROVIDERS = new Set(["kiro"])
+
 type ModeOption = { id: string; name: string; description?: string }
 type ModelOption = { modelId: string; name: string }
 const decodeTodos = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Array(Todo.Info)))
@@ -121,7 +123,7 @@ async function sendUsageUpdate(
         sessionUpdate: "usage_update",
         used,
         size,
-        cost: { amount: totalCost, currency: "USD" },
+        cost: { amount: totalCost, currency: CREDIT_PROVIDERS.has(msg.providerID) ? "credits" : "USD" },
       },
     })
     .catch((error) => {
