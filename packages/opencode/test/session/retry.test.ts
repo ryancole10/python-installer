@@ -418,4 +418,74 @@ describe("session.message-v2.fromError", () => {
       message: "An error occurred while processing your request.",
     })
   })
+
+  test("maps wrapped OpenAI stream errors to retryable APIError", () => {
+    const result = MessageV2.fromError(
+      new Error(
+        JSON.stringify({
+          error: {
+            code: "server_is_overloaded",
+            type: "server_error",
+            message: "The model is currently overloaded.",
+          },
+        }),
+      ),
+      { providerID: ProviderID.make("openai") },
+    )
+
+    expect(MessageV2.APIError.isInstance(result)).toBe(true)
+    if (!MessageV2.APIError.isInstance(result)) throw new Error("expected APIError")
+
+    expect(result.data.isRetryable).toBe(true)
+    expect(SessionRetry.retryable(result, retryProvider)).toBeDefined()
+  })
+
+  test("maps wrapped OpenAI stream error types with empty codes to retryable APIError", () => {
+    const result = MessageV2.fromError(
+      new Error(
+        JSON.stringify({
+          error: {
+            code: "",
+            type: "server_error",
+            message: "The upstream service failed.",
+          },
+        }),
+      ),
+      { providerID: ProviderID.make("openai") },
+    )
+
+    expect(MessageV2.APIError.isInstance(result)).toBe(true)
+    if (!MessageV2.APIError.isInstance(result)) throw new Error("expected APIError")
+
+    expect(result.data.isRetryable).toBe(true)
+    expect(SessionRetry.retryable(result, retryProvider)).toBeDefined()
+  })
+
+  test("maps double-wrapped OpenAI stream errors to retryable APIError", () => {
+    const result = MessageV2.fromError(
+      new Error(
+        JSON.stringify({
+          error: {
+            type: "error",
+            sequence_number: 2,
+            error: {
+              code: "server_is_overloaded",
+              type: "service_unavailable_error",
+              message: "Our servers are currently overloaded. Please try again later.",
+            },
+          },
+        }),
+      ),
+      { providerID: ProviderID.make("openai") },
+    )
+
+    expect(MessageV2.APIError.isInstance(result)).toBe(true)
+    if (!MessageV2.APIError.isInstance(result)) throw new Error("expected APIError")
+
+    expect(result.data.message).toBe("Our servers are currently overloaded. Please try again later.")
+    expect(result.data.isRetryable).toBe(true)
+    expect(SessionRetry.retryable(result, retryProvider)).toEqual({
+      message: "Our servers are currently overloaded. Please try again later.",
+    })
+  })
 })
