@@ -1237,8 +1237,8 @@ export const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
-    const runLoop: (sessionID: SessionID) => Effect.Effect<MessageV2.WithParts, never, SessionGoal.Service | Config.Service> = Effect.fn("SessionPrompt.run")(
-      function* (sessionID: SessionID) {
+    const runLoop = Effect.fn("SessionPrompt.run")(
+      function* (sessionID: SessionID, goalSvc: SessionGoal.Interface | undefined) {
         const ctx = yield* InstanceState.context
         const slog = elog.with({ sessionID })
         let structured: unknown
@@ -1475,10 +1475,8 @@ export const layer = Layer.effect(
             Effect.onInterrupt(() => finalizeInterruptedAssistant),
           )
           // Track token usage for active goals on every LLM turn
-          const goalSvcOpt = yield* Effect.serviceOption(SessionGoal.Service)
           const configSvc = yield* Config.Service
           const cfg = yield* configSvc.get()
-          const goalSvc = Option.isSome(goalSvcOpt) ? goalSvcOpt.value : undefined
           if (goalSvc && cfg.experimental?.goals === true) {
             const goal = yield* goalSvc.get(sessionID)
             if (goal) {
@@ -1536,13 +1534,19 @@ export const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
+      const goalSvc = yield* Effect.serviceOption(SessionGoal.Service).pipe(
+        Effect.matchEffect({
+          onSuccess: (opt) => Effect.succeed(Option.isSome(opt) ? opt.value : undefined),
+          onFailure: () => Effect.succeed(undefined),
+        }),
+      )
       return yield* state.ensureRunning(
         input.sessionID,
         lastAssistant(input.sessionID),
         // runLoop requires Config.Service, but ensureRunning
         // expects R = never. Config.Service is provided by
         // AppLayer at runtime, so the cast is safe.
-        runLoop(input.sessionID) as Effect.Effect<MessageV2.WithParts>,
+        runLoop(input.sessionID, goalSvc) as Effect.Effect<MessageV2.WithParts>,
       )
     })
 
