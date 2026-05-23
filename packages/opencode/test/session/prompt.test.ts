@@ -22,7 +22,7 @@ import { ModelID, ProviderID } from "../../src/provider/schema"
 import { Question } from "../../src/question"
 import { Todo } from "../../src/session/todo"
 import { Session } from "@/session/session"
-import { SessionMessageTable } from "../../src/session/session.sql"
+import { SessionMessageTable, GoalTable } from "../../src/session/session.sql"
 import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
@@ -2315,4 +2315,135 @@ noLLMServer.instance(
       }
     }),
   30_000,
+)
+
+noLLMServer.instance(
+  "/goal pause pauses active goal via prompt.command()",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Goal command test" })
+
+      // Insert a goal via direct DB (SessionGoal.Service not available in this context)
+      yield* Effect.sync(() =>
+        Database.use((db) =>
+          db.insert(GoalTable).values({
+            thread_id: chat.id,
+            goal_id: "e2e-test-goal",
+            objective: "fix the bug",
+            status: "active",
+            tokens_used: 0,
+            time_used_seconds: 0,
+            iteration_count: 0,
+            token_budget: null,
+            time_created: Date.now(),
+            time_updated: Date.now(),
+          }).run(),
+        ),
+      )
+
+      const msg = yield* prompt.command({
+        sessionID: chat.id,
+        command: "goal",
+        arguments: "pause",
+        agent: "build",
+      })
+
+      expect((msg.parts[0] as { text: string }).text).toBe("Goal paused: fix the bug")
+
+      const rows = yield* Effect.sync(() =>
+        Database.use((db) =>
+          db.select().from(GoalTable).where(Database.eq(GoalTable.thread_id, chat.id)).all(),
+        ),
+      )
+      expect(rows[0].status).toBe("paused")
+    }),
+  { config: { experimental: { goals: true } } },
+)
+
+noLLMServer.instance(
+  "/goal resume resumes paused goal via prompt.command()",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Goal command test" })
+
+      yield* Effect.sync(() =>
+        Database.use((db) =>
+          db.insert(GoalTable).values({
+            thread_id: chat.id,
+            goal_id: "e2e-test-goal",
+            objective: "refactor",
+            status: "paused",
+            tokens_used: 0,
+            time_used_seconds: 0,
+            iteration_count: 0,
+            token_budget: null,
+            time_created: Date.now(),
+            time_updated: Date.now(),
+          }).run(),
+        ),
+      )
+
+      const msg = yield* prompt.command({
+        sessionID: chat.id,
+        command: "goal",
+        arguments: "resume",
+        agent: "build",
+      })
+
+      expect((msg.parts[0] as { text: string }).text).toBe("Goal resumed: refactor")
+      const rows = yield* Effect.sync(() =>
+        Database.use((db) =>
+          db.select().from(GoalTable).where(Database.eq(GoalTable.thread_id, chat.id)).all(),
+        ),
+      )
+      expect(rows[0].status).toBe("active")
+    }),
+  { config: { experimental: { goals: true } } },
+)
+
+noLLMServer.instance(
+  "/goal clear removes goal via prompt.command()",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Goal command test" })
+
+      yield* Effect.sync(() =>
+        Database.use((db) =>
+          db.insert(GoalTable).values({
+            thread_id: chat.id,
+            goal_id: "e2e-test-goal",
+            objective: "temp",
+            status: "active",
+            tokens_used: 0,
+            time_used_seconds: 0,
+            iteration_count: 0,
+            token_budget: null,
+            time_created: Date.now(),
+            time_updated: Date.now(),
+          }).run(),
+        ),
+      )
+
+      const msg = yield* prompt.command({
+        sessionID: chat.id,
+        command: "goal",
+        arguments: "clear",
+        agent: "build",
+      })
+
+      expect((msg.parts[0] as { text: string }).text).toBe("Goal cleared.")
+      const rows = yield* Effect.sync(() =>
+        Database.use((db) =>
+          db.select().from(GoalTable).where(Database.eq(GoalTable.thread_id, chat.id)).all(),
+        ),
+      )
+      expect(rows).toHaveLength(0)
+    }),
+  { config: { experimental: { goals: true } } },
 )
