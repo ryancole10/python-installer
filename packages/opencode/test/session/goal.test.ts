@@ -243,7 +243,7 @@ it.instance("get returns undefined for non-existent goal", () =>
   }),
 )
 
-// ── --token-budget parsing regex tests ──
+// ── --token-budget parsing tests ──
 
 const BUDGET_RE = /--token-budget\s+(\d+)/
 
