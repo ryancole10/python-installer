@@ -142,6 +142,24 @@ const config = (name: string) => ({
 })
 
 mcpTest.instance(
+  "clientMetadata includes configured OAuth scope",
+  () =>
+    Effect.gen(function* () {
+      const auth = yield* McpAuth.Service
+      const provider = new McpOAuthProvider(
+        "test-scope",
+        "https://example.com/mcp",
+        { scope: "openid email profile" },
+        { onRedirect: async () => {} },
+        auth,
+      )
+
+      expect(provider.clientMetadata.scope).toBe("openid email profile")
+    }),
+  { config: config("test-scope") },
+)
+
+mcpTest.instance(
   "first connect to OAuth server shows needs_auth instead of failed",
   () =>
     MCP.Service.use((mcp) =>
