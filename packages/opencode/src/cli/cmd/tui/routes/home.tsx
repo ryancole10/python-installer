@@ -45,6 +45,18 @@ export function Home() {
   }
 
   // Wait for sync and model store to be ready before auto-submitting --prompt
+  const directory = useDirectory()
+  const dirParts = createMemo(() => {
+    const dir = directory()
+    const hasBranch = dir.includes(":")
+    const [path, branch] = hasBranch ? dir.split(":") : [dir, null]
+    const parts = path.split("/")
+    const parent = parts.slice(0, -1).join("/")
+    const repo = parts.at(-1)
+    return { parent, repo, branch }
+  })
+
+  const keybind = useKeybind()
   createEffect(() => {
     const r = ref()
     if (sent) return
