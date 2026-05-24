@@ -435,6 +435,26 @@ export class Agent implements ACPAgent {
         return
       }
 
+      case "file.edited": {
+        const props = event.properties
+        const session = this.sessionManager.tryGet(props.sessionID)
+        if (!session) return
+
+        if (this.config.clientCapabilities?.fs?.writeTextFile) {
+          try {
+            await this.connection.writeTextFile({
+              sessionId: session.id,
+              path: props.file,
+              content: await Bun.file(props.file).text(),
+            })
+            log.info("synced file edit to ACP client", { filepath: props.file, sessionId: session.id })
+          } catch (error) {
+            log.error("failed to sync file edit to ACP client", { error, filepath: props.file, sessionId: session.id })
+          }
+        }
+        return
+      }
+
       case "message.part.delta": {
         const props = event.properties
         const session = this.sessionManager.tryGet(props.sessionID)
@@ -504,6 +524,7 @@ export class Agent implements ACPAgent {
 
   async initialize(params: InitializeRequest): Promise<InitializeResponse> {
     log.info("initialize", { protocolVersion: params.protocolVersion })
+    this.config.clientCapabilities = params.clientCapabilities
 
     const authMethod: AuthMethod = {
       description: "Run `opencode auth login` in the terminal",
