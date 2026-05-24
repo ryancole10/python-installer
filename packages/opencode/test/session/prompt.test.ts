@@ -58,10 +58,15 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 
 void Log.init({ print: false })
 
+let summarizeCalls = 0
+
 const summary = Layer.succeed(
   SessionSummary.Service,
   SessionSummary.Service.of({
-    summarize: () => Effect.void,
+    summarize: () =>
+      Effect.sync(() => {
+        summarizeCalls++
+      }),
     diff: () => Effect.succeed([]),
     computeDiff: () => Effect.succeed([]),
   }),
@@ -294,6 +299,13 @@ function providerCfg(url: string) {
   }
 }
 
+function providerCfgWithSession(url: string, session: Config.Info["session"]) {
+  return {
+    ...providerCfg(url),
+    session,
+  }
+}
+
 const writeText = Effect.fn("test.writeText")(function* (file: string, text: string) {
   const fs = yield* AppFileSystem.Service
   yield* fs.writeWithDirs(file, text)
@@ -479,6 +491,54 @@ it.instance("loop calls LLM and returns assistant message", () =>
     const parts = result.parts.filter((p) => p.type === "text")
     expect(parts.some((p) => p.type === "text" && p.text === "world")).toBe(true)
     expect(yield* llm.hits).toHaveLength(1)
+  }),
+)
+
+it.instance("loop schedules automatic summaries by default", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    summarizeCalls = 0
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+    yield* llm.text("world")
+
+    yield* prompt.loop({ sessionID: chat.id })
+    yield* Effect.sleep("10 millis")
+    expect(summarizeCalls).toBe(2)
+  }),
+)
+
+it.instance("loop skips session summary when session.summarize is false", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => providerCfgWithSession(url, { summarize: false }))
+    summarizeCalls = 0
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+    yield* llm.text("world")
+
+    yield* prompt.loop({ sessionID: chat.id })
+    yield* Effect.sleep("10 millis")
+    expect(summarizeCalls).toBe(0)
   }),
 )
 
@@ -776,6 +836,7 @@ it.instance(
         title: "Pinned",
         permission: [{ permission: "*", pattern: "*", action: "allow" }],
       })
+
       yield* llm.tool("task", {
         description: "inspect bug",
         prompt: "look into the cache key path",

@@ -330,6 +330,16 @@ it.instance(
 )
 
 it.instance(
+  "loads session summarize config",
+  Effect.gen(function* () {
+    const config = yield* Config.Service.use((svc) => svc.get())
+    expect(config.session?.summarize).toBe(false)
+  }),
+  { config: { session: { summarize: false } } },
+)
+
+
+it.instance(
   "loads shell config field",
   Effect.gen(function* () {
     const config = yield* Config.use.get()
