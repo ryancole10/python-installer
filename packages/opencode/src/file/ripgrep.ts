@@ -1,7 +1,7 @@
 import path from "path"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
-import { Cause, Context, Effect, Fiber, Layer, Queue, Schema, Stream } from "effect"
+import { Cause, Context, Effect, Fiber, Layer, Option, Queue, Schema, Stream } from "effect"
 import type { PlatformError } from "effect/PlatformError"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { ChildProcess } from "effect/unstable/process"
@@ -11,6 +11,7 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Global } from "@opencode-ai/core/global"
 import * as Log from "@opencode-ai/core/util/log"
 import { sanitizedProcessEnv } from "@opencode-ai/core/util/opencode-process"
+import { Config } from "@/config/config"
 import { which } from "@/util/which"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
 
@@ -232,6 +233,13 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | ChildPro
       const http = HttpClient.filterStatusOk(yield* HttpClient.HttpClient)
       const spawner = yield* ChildProcessSpawner
 
+      const followDefault = Effect.gen(function* () {
+        const configSvc = yield* Effect.serviceOption(Config.Service)
+        if (Option.isNone(configSvc)) return false
+        const cfg = yield* configSvc.value.get().pipe(Effect.catch(() => Effect.succeed(undefined)))
+        return cfg?.follow_symlinks ?? false
+      })
+
       const run = Effect.fnUntraced(function* (command: string, args: string[], opts?: { cwd?: string }) {
         const handle = yield* spawner.spawn(
           ChildProcess.make(command, args, { cwd: opts?.cwd, extendEnv: true, stdin: "ignore" }),
@@ -349,10 +357,11 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | ChildPro
       const files: Interface["files"] = (input) =>
         Stream.callback<string, PlatformError | Error>((queue) =>
           Effect.gen(function* () {
+            const follow = input.follow ?? (yield* followDefault)
             yield* Effect.forkScoped(
               Effect.gen(function* () {
                 yield* check(input.cwd)
-                const handle = yield* spawner.spawn(yield* command(input.cwd, filesArgs(input)))
+                const handle = yield* spawner.spawn(yield* command(input.cwd, filesArgs({ ...input, follow })))
                 const stderr = yield* Stream.mkString(Stream.decodeText(handle.stderr)).pipe(Effect.forkScoped)
                 const stdout = yield* Stream.decodeText(handle.stdout).pipe(
                   Stream.splitLines,
@@ -380,10 +389,11 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | ChildPro
 
       const search: Interface["search"] = Effect.fn("Ripgrep.search")(function* (input: SearchInput) {
         yield* check(input.cwd)
+        const follow = input.follow ?? (yield* followDefault)
 
         const program = Effect.scoped(
           Effect.gen(function* () {
-            const handle = yield* spawner.spawn(yield* command(input.cwd, searchArgs(input)))
+            const handle = yield* spawner.spawn(yield* command(input.cwd, searchArgs({ ...input, follow })))
 
             const [items, stderr, code] = yield* Effect.all(
               [
