@@ -787,6 +787,88 @@ Nested agent prompt`,
   }),
 )
 
+it.instance("agent .md with frontmatter prompt and empty body uses frontmatter prompt", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* mkdirEffect(path.join(test.directory, ".opencode", "agent"))
+    yield* writeTextEffect(
+      path.join(test.directory, ".opencode", "agent", "frontmatter-only.md"),
+      `---
+model: test/model
+prompt: "You are a custom assistant."
+---
+`,
+    )
+    const config = yield* Config.Service.use((svc) => svc.get())
+    expect(config.agent?.["frontmatter-only"]).toEqual(
+      expect.objectContaining({
+        name: "frontmatter-only",
+        prompt: "You are a custom assistant.",
+      }),
+    )
+  }),
+)
+
+it.instance("agent .md with both body and frontmatter prompt uses body", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* mkdirEffect(path.join(test.directory, ".opencode", "agent"))
+    yield* writeTextEffect(
+      path.join(test.directory, ".opencode", "agent", "both.md"),
+      `---
+model: test/model
+prompt: "Frontmatter prompt"
+---
+Body prompt wins`,
+    )
+    const config = yield* Config.Service.use((svc) => svc.get())
+    expect(config.agent?.["both"]).toEqual(
+      expect.objectContaining({
+        name: "both",
+        prompt: "Body prompt wins",
+      }),
+    )
+  }),
+)
+
+it.instance("agent .md prompt resolves {env:VAR} substitution", () =>
+  withProcessEnv(
+    "__TEST_AGENT_VAR",
+    "resolved-value",
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* mkdirEffect(path.join(test.directory, ".opencode", "agent"))
+      yield* writeTextEffect(
+        path.join(test.directory, ".opencode", "agent", "env-sub.md"),
+        `---
+model: test/model
+---
+Hello {env:__TEST_AGENT_VAR}`,
+      )
+      const config = yield* Config.Service.use((svc) => svc.get())
+      expect(config.agent?.["env-sub"]?.prompt).toBe("Hello resolved-value")
+    }),
+  ),
+)
+
+it.instance("agent .md frontmatter prompt resolves {file:path} substitution", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* mkdirEffect(path.join(test.directory, ".opencode", "agent"))
+    yield* writeTextEffect(path.join(test.directory, "system-prompt.txt"), "File content here")
+    yield* writeTextEffect(
+      path.join(test.directory, ".opencode", "agent", "file-sub.md"),
+      `---
+model: test/model
+prompt: "{file:../../system-prompt.txt}"
+---
+`,
+    )
+    const config = yield* Config.Service.use((svc) => svc.get())
+    expect(config.agent?.["file-sub"]?.prompt).toBe("File content here")
+  }),
+)
+
 it.instance("loads commands from .opencode/command (singular)", () =>
   Effect.gen(function* () {
     const test = yield* TestInstance
