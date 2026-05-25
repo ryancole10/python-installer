@@ -56,9 +56,10 @@ import { Reference } from "@/reference/reference"
 import * as DateTime from "effect/DateTime"
 import { eq } from "@/storage/db"
 import * as Database from "@/storage/db"
-import { SessionTable } from "./session.sql"
+import { SessionTable, GoalTable } from "./session.sql"
 import { referencePromptMetadata, referenceTextPart } from "./prompt/reference"
 import { SessionReminders } from "./reminders"
+import { SessionGoal } from "./goal"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 
@@ -1242,12 +1243,13 @@ export const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
-    const runLoop: (sessionID: SessionID) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.run")(
-      function* (sessionID: SessionID) {
+    const runLoop = Effect.fn("SessionPrompt.run")(
+      function* (sessionID: SessionID, goalSvc: SessionGoal.Interface | undefined) {
         const ctx = yield* InstanceState.context
         const slog = elog.with({ sessionID })
         let structured: unknown
         let step = 0
+        let goalTurnStart = 0
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         while (true) {
@@ -1489,7 +1491,55 @@ export const layer = Layer.effect(
             Effect.ensuring(instruction.clear(handle.message.id)),
             Effect.onInterrupt(() => finalizeInterruptedAssistant),
           )
-          if (outcome === "break") break
+          // Track token usage for active goals on every LLM turn
+          const configSvc = yield* Config.Service
+          const cfg = yield* configSvc.get()
+          if (goalSvc && cfg.experimental?.goals === true) {
+            const goal = yield* goalSvc.get(sessionID)
+            if (goal) {
+              const now = Date.now()
+              const t = handle.message.tokens
+              const tokensDelta = t ? (t.total ?? t.input + t.output + t.reasoning + t.cache.read + t.cache.write) : 0
+              const timeDeltaSeconds = goalTurnStart > 0 ? Math.round((now - goalTurnStart) / 1000) : 0
+              yield* goalSvc.accountUsage(sessionID, tokensDelta, timeDeltaSeconds)
+              goalTurnStart = now
+            }
+          }
+          if (outcome === "break") {
+            if (goalSvc && cfg.experimental?.goals === true) {
+              const goal = yield* goalSvc.get(sessionID)
+              if (goal && goalSvc.isGoalContinueNeeded(goal)) {
+                goalTurnStart = Date.now()
+                yield* goalSvc.incrementIteration(sessionID)
+                const updatedGoal = yield* goalSvc.get(sessionID)
+                if (updatedGoal && goalSvc.isGoalContinueNeeded(updatedGoal)) {
+                  const contPrompt = updatedGoal.status === "budget_limited"
+                    ? goalSvc.getBudgetLimitPrompt(updatedGoal)
+                    : goalSvc.getContinuationPrompt(updatedGoal)
+                  const msgId = MessageID.ascending()
+                  const contMsg: MessageV2.User = {
+                    id: msgId,
+                    role: "user",
+                    sessionID,
+                    time: { created: Date.now() },
+                    agent: lastUser.agent,
+                    model: lastUser.model,
+                  }
+                  yield* sessions.updateMessage(contMsg)
+                  yield* sessions.updatePart({
+                    id: PartID.ascending(),
+                    messageID: msgId,
+                    sessionID,
+                    type: "text",
+                    text: contPrompt,
+                    synthetic: true,
+                  } satisfies MessageV2.TextPart)
+                  continue
+                }
+              }
+            }
+            break
+          }
           continue
         }
 
@@ -1501,7 +1551,20 @@ export const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
-      return yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
+      const goalSvc = yield* Effect.serviceOption(SessionGoal.Service).pipe(
+        Effect.matchEffect({
+          onSuccess: (opt) => Effect.succeed(Option.isSome(opt) ? opt.value : undefined),
+          onFailure: () => Effect.succeed(undefined),
+        }),
+      )
+      return yield* state.ensureRunning(
+        input.sessionID,
+        lastAssistant(input.sessionID),
+        // runLoop requires Config.Service, but ensureRunning
+        // expects R = never. Config.Service is provided by
+        // AppLayer at runtime, so the cast is safe.
+        runLoop(input.sessionID, goalSvc) as Effect.Effect<MessageV2.WithParts>,
+      )
     })
 
     const shell: (input: ShellInput) => Effect.Effect<MessageV2.WithParts, Session.BusyError> = Effect.fn(
@@ -1523,25 +1586,102 @@ export const layer = Layer.effect(
       }
       const agentName = cmd.agent ?? input.agent
 
-      const raw = input.arguments.match(argsRegex) ?? []
+      let parsedTokenBudget: number | undefined
+      let goalArguments = input.arguments
+      // Handle /goal pause, /goal resume, /goal clear subcommands
+      if (input.command === "goal") {
+        const trimmed = input.arguments.trim()
+        if (trimmed === "pause" || trimmed === "resume" || trimmed === "clear") {
+          const dbGoal = yield* Effect.sync(() =>
+            Database.use((db) => db.select().from(GoalTable).where(eq(GoalTable.thread_id, input.sessionID)).limit(1).all()),
+          )
+          const existing = dbGoal[0]
+          if (trimmed === "pause") {
+            const text = existing
+              ? `Goal paused: ${existing.objective}`
+              : "No active goal to pause."
+            if (existing) {
+              yield* Effect.sync(() =>
+                Database.use((db) =>
+                  db.update(GoalTable).set({ status: "paused" as const, time_updated: Date.now() }).where(eq(GoalTable.thread_id, input.sessionID)).run(),
+                ),
+              )
+            }
+            const msg = yield* createUserMessage({
+              sessionID: input.sessionID,
+              agent: input.agent,
+              parts: [{ type: "text" as const, text }],
+              noReply: true,
+            })
+            return msg
+          }
+          if (trimmed === "resume") {
+            const text = existing
+              ? `Goal resumed: ${existing.objective}`
+              : "No paused goal to resume."
+            if (existing) {
+              yield* Effect.sync(() =>
+                Database.use((db) =>
+                  db.update(GoalTable).set({ status: "active" as const, time_updated: Date.now() }).where(eq(GoalTable.thread_id, input.sessionID)).run(),
+                ),
+              )
+            }
+            const msg = yield* createUserMessage({
+              sessionID: input.sessionID,
+              agent: input.agent,
+              parts: [{ type: "text" as const, text }],
+              noReply: true,
+            })
+            return msg
+          }
+          if (trimmed === "clear") {
+            if (existing) {
+              yield* Effect.sync(() =>
+                Database.use((db) => db.delete(GoalTable).where(eq(GoalTable.thread_id, input.sessionID)).run()),
+              )
+            }
+            const msg = yield* createUserMessage({
+              sessionID: input.sessionID,
+              agent: input.agent,
+              parts: [{ type: "text" as const, text: "Goal cleared." }],
+              noReply: true,
+            })
+            return msg
+          }
+        }
+        // Parse --token-budget <N> from arguments
+        const budgetMatch = trimmed.match(/--token-budget\s+(\d+)/)
+        parsedTokenBudget = budgetMatch ? Number(budgetMatch[1]) : undefined
+        if (parsedTokenBudget !== undefined) {
+          goalArguments = trimmed.replace(/--token-budget\s+\d+/, "").trim()
+        }
+      }
+
+      const raw = goalArguments.match(argsRegex) ?? []
       const args = raw.map((arg) => arg.replace(quoteTrimRegex, ""))
       const templateCommand = yield* Effect.promise(async () => cmd.template)
 
-      const placeholders = templateCommand.match(placeholderRegex) ?? []
+      // Inject budget info into template if --token-budget was specified
+      let goalTemplate = templateCommand
+      if (parsedTokenBudget !== undefined) {
+        goalTemplate = goalTemplate.replace("$ARGUMENTS", `$ARGUMENTS\n\nToken Budget: ${parsedTokenBudget} tokens`)
+      }
+
+      const placeholders = goalTemplate.match(placeholderRegex) ?? []
       let last = 0
       for (const item of placeholders) {
         const value = Number(item.slice(1))
         if (value > last) last = value
       }
 
-      const withArgs = templateCommand.replaceAll(placeholderRegex, (_, index) => {
+      const withArgs = goalTemplate.replaceAll(placeholderRegex, (_, index) => {
         const position = Number(index)
         const argIndex = position - 1
         if (argIndex >= args.length) return ""
         if (position === last) return args.slice(argIndex).join(" ")
         return args[argIndex]
       })
-      const usesArgumentsPlaceholder = templateCommand.includes("$ARGUMENTS")
+      const usesArgumentsPlaceholder = goalTemplate.includes("$ARGUMENTS")
       let template = withArgs.replaceAll("$ARGUMENTS", input.arguments)
 
       if (placeholders.length === 0 && !usesArgumentsPlaceholder && input.arguments.trim()) {

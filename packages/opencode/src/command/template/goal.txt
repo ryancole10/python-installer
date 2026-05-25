@@ -1,0 +1,6 @@
+I want you to achieve this goal: $ARGUMENTS
+
+You have get_goal, create_goal and update_goal tools available to manage goal status.
+Work autonomously on this goal across multiple turns.
+
+If a goal is already set for this session, use get_goal to check it and continue working.

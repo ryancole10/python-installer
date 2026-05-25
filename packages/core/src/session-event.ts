@@ -362,6 +362,52 @@ export namespace Compaction {
   export type Ended = typeof Ended.Type
 }
 
+export namespace Goal {
+  export const Set = EventV2.define({
+    type: "session.next.goal.set",
+    ...options,
+    schema: {
+      ...Base,
+      objective: Schema.String,
+      tokenBudget: Schema.Finite.pipe(Schema.optional),
+    },
+  })
+  export type Set = typeof Set.Type
+
+  export const Updated = EventV2.define({
+    type: "session.next.goal.updated",
+    ...options,
+    schema: {
+      ...Base,
+      status: Schema.String,
+      iterationCount: Schema.Finite,
+      tokensUsed: Schema.Finite,
+    },
+  })
+  export type Updated = typeof Updated.Type
+
+  export const Cleared = EventV2.define({
+    type: "session.next.goal.cleared",
+    ...options,
+    schema: {
+      ...Base,
+    },
+  })
+  export type Cleared = typeof Cleared.Type
+
+  export const Completed = EventV2.define({
+    type: "session.next.goal.completed",
+    ...options,
+    schema: {
+      ...Base,
+      objective: Schema.String,
+      iterations: Schema.Finite,
+      tokensUsed: Schema.Finite,
+    },
+  })
+  export type Completed = typeof Completed.Type
+}
+
 export const All = Schema.Union(
   [
     AgentSwitched,
@@ -390,6 +436,10 @@ export const All = Schema.Union(
     Compaction.Started,
     Compaction.Delta,
     Compaction.Ended,
+    Goal.Set,
+    Goal.Updated,
+    Goal.Cleared,
+    Goal.Completed,
   ],
   {
     mode: "oneOf",

@@ -409,6 +409,12 @@ export function update<Result>(adapter: Adapter<Result>, event: SessionEvent.Eve
         )
       }
     },
+    // Goal events are intentionally no-ops here — goal state is managed by
+    // SessionGoal service (SQLite) and consumed in the prompt loop's runLoop.
+    "session.next.goal.set": () => {},
+    "session.next.goal.updated": () => {},
+    "session.next.goal.cleared": () => {},
+    "session.next.goal.completed": () => {},
   })
 
   return adapter.finish()
