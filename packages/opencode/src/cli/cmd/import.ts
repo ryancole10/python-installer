@@ -186,8 +186,10 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
       .run(),
   )
 
-  for (const msg of exportData.messages) {
-    const msgInfo = decodeMessageInfo(msg.info) as MessageV2.Info
+  for (const [index, msg] of exportData.messages.entries()) {
+    const msgInfo = decodeMessageInfo(
+      MessageV2.normalizeInfoForRead(msg.info, exportData.messages, index),
+    ) as MessageV2.Info
     const { id, sessionID: _, ...msgData } = msgInfo
     Database.use((db) =>
       db
@@ -203,7 +205,7 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
     )
 
     for (const part of msg.parts) {
-      const partInfo = decodePart(part) as MessageV2.Part
+      const partInfo = decodePart(MessageV2.normalizePartForRead(part)) as MessageV2.Part
       const { id: partId, sessionID: _s, messageID, ...partData } = partInfo
       Database.use((db) =>
         db
