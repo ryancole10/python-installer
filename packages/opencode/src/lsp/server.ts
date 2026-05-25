@@ -23,6 +23,27 @@ const pathExists = async (p: string) =>
     .catch(() => false)
 const run = (cmd: string[], opts: Process.RunOptions = {}) => Process.run(cmd, { ...opts, nothrow: true })
 const output = (cmd: string[], opts: Process.RunOptions = {}) => Process.text(cmd, { ...opts, nothrow: true })
+const JsRootMarkers = [
+  "package.json",
+  "tsconfig.json",
+  "jsconfig.json",
+  "package-lock.json",
+  "bun.lockb",
+  "bun.lock",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+]
+
+const resolveModule = (specifier: string, root: string, ctx: InstanceContext) =>
+  Module.resolve(specifier, root) ?? (root === ctx.directory ? undefined : Module.resolve(specifier, ctx.directory))
+
+const logMissing = (id: string, dependency: string, root: string, ctx: InstanceContext) =>
+  log.info(`${id} dependency not found`, {
+    dependency,
+    root,
+    directory: ctx.directory,
+    worktree: ctx.worktree,
+  })
 
 export interface Handle {
   process: ChildProcessWithoutNullStreams
@@ -93,17 +114,20 @@ export const Deno: Info = {
 
 export const Typescript: Info = {
   id: "typescript",
-  root: NearestRoot(
-    ["package-lock.json", "bun.lockb", "bun.lock", "pnpm-lock.yaml", "yarn.lock"],
-    ["deno.json", "deno.jsonc"],
-  ),
+  root: NearestRoot(JsRootMarkers, ["deno.json", "deno.jsonc"]),
   extensions: [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"],
   async spawn(root, ctx) {
-    const tsserver = Module.resolve("typescript/lib/tsserver.js", ctx.directory)
-    log.info("typescript server", { tsserver })
-    if (!tsserver) return
+    const tsserver = resolveModule("typescript/lib/tsserver.js", root, ctx)
+    log.info("typescript server", { root, tsserver })
+    if (!tsserver) {
+      logMissing("typescript", "typescript/lib/tsserver.js", root, ctx)
+      return
+    }
     const bin = await Npm.which("typescript-language-server")
-    if (!bin) return
+    if (!bin) {
+      logMissing("typescript", "typescript-language-server", root, ctx)
+      return
+    }
     const proc = spawn(bin, ["--stdio"], {
       cwd: root,
       env: {
@@ -124,7 +148,7 @@ export const Typescript: Info = {
 export const Vue: Info = {
   id: "vue",
   extensions: [".vue"],
-  root: NearestRoot(["package-lock.json", "bun.lockb", "bun.lock", "pnpm-lock.yaml", "yarn.lock"]),
+  root: NearestRoot(JsRootMarkers),
   async spawn(root, _ctx, flags) {
     let binary = which("vue-language-server")
     const args: string[] = []
@@ -152,11 +176,14 @@ export const Vue: Info = {
 
 export const ESLint: Info = {
   id: "eslint",
-  root: NearestRoot(["package-lock.json", "bun.lockb", "bun.lock", "pnpm-lock.yaml", "yarn.lock"]),
+  root: NearestRoot(JsRootMarkers),
   extensions: [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue"],
   async spawn(root, ctx, flags) {
-    const eslint = Module.resolve("eslint", ctx.directory)
-    if (!eslint) return
+    const eslint = resolveModule("eslint", root, ctx)
+    if (!eslint) {
+      logMissing("eslint", "eslint", root, ctx)
+      return
+    }
     log.info("spawning eslint server")
     const serverPath = path.join(Global.Path.bin, "vscode-eslint", "server", "out", "eslintServer.js")
     if (!(await Filesystem.exists(serverPath))) {
@@ -1138,11 +1165,11 @@ export const Svelte: Info = {
 export const Astro: Info = {
   id: "astro",
   extensions: [".astro"],
-  root: NearestRoot(["package-lock.json", "bun.lockb", "bun.lock", "pnpm-lock.yaml", "yarn.lock"]),
+  root: NearestRoot(JsRootMarkers),
   async spawn(root, ctx, flags) {
-    const tsserver = Module.resolve("typescript/lib/tsserver.js", ctx.directory)
+    const tsserver = resolveModule("typescript/lib/tsserver.js", root, ctx)
     if (!tsserver) {
-      log.info("typescript not found, required for Astro language server")
+      logMissing("astro", "typescript/lib/tsserver.js", root, ctx)
       return
     }
     const tsdk = path.dirname(tsserver)
