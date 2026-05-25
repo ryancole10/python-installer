@@ -3,20 +3,10 @@ import { lazy } from "../../../../util/lazy.js"
 import { tmpdir } from "os"
 import path from "path"
 import fs from "fs/promises"
-import { Effect } from "effect"
-import { ChildProcess } from "effect/unstable/process"
-import { AppProcess } from "@opencode-ai/core/process"
 import * as Filesystem from "../../../../util/filesystem"
 import * as Process from "../../../../util/process"
-
-const writeWithStdin = (cmd: string[], text: string): Promise<void> =>
-  Effect.runPromise(
-    AppProcess.Service.use((svc) => svc.run(ChildProcess.make(cmd[0]!, cmd.slice(1)), { stdin: text })).pipe(
-      Effect.provide(AppProcess.defaultLayer),
-      Effect.catch(() => Effect.void),
-      Effect.asVoid,
-    ),
-  ).catch(() => undefined)
+import { Config } from "../../../../config/index.js"
+import { AppRuntime } from "../../../../effect/app-runtime.js"
 
 // Lazy load which and clipboardy to avoid expensive execa/which/isexe chain at startup
 const getWhich = lazy(async () => {
@@ -137,23 +127,94 @@ const getCopyMethod = lazy(async () => {
   if (os === "linux") {
     if (process.env["WAYLAND_DISPLAY"] && which("wl-copy")) {
       console.log("clipboard: using wl-copy")
-      return (text: string) => writeWithStdin(["wl-copy"], text)
+      return async (text: string) => {
+        const config = await AppRuntime.runPromise(Config.Service.use((cfg) => cfg.get())).catch(
+          () => ({}) as Config.Info,
+        )
+        const enablePrimary = config.clipboard?.linux?.enablePrimaryCopy ?? false
+        const proc = Process.spawn(["wl-copy"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" })
+        if (!proc.stdin) return
+        proc.stdin.write(text)
+        proc.stdin.end()
+        await proc.exited.catch(() => {})
+        if (enablePrimary) {
+          const procPrimary = Process.spawn(["wl-copy", "--primary"], {
+            stdin: "pipe",
+            stdout: "ignore",
+            stderr: "ignore",
+          })
+          if (!procPrimary.stdin) return
+          procPrimary.stdin.write(text)
+          procPrimary.stdin.end()
+          await procPrimary.exited.catch(() => {})
+        }
+      }
     }
     if (which("xclip")) {
       console.log("clipboard: using xclip")
-      return (text: string) => writeWithStdin(["xclip", "-selection", "clipboard"], text)
+      return async (text: string) => {
+        const config = await AppRuntime.runPromise(Config.Service.use((cfg) => cfg.get())).catch(
+          () => ({}) as Config.Info,
+        )
+        const enablePrimary = config.clipboard?.linux?.enablePrimaryCopy ?? false
+        const proc = Process.spawn(["xclip", "-selection", "clipboard"], {
+          stdin: "pipe",
+          stdout: "ignore",
+          stderr: "ignore",
+        })
+        if (!proc.stdin) return
+        proc.stdin.write(text)
+        proc.stdin.end()
+        await proc.exited.catch(() => {})
+        if (enablePrimary) {
+          const procPrimary = Process.spawn(["xclip", "-selection", "primary"], {
+            stdin: "pipe",
+            stdout: "ignore",
+            stderr: "ignore",
+          })
+          if (!procPrimary.stdin) return
+          procPrimary.stdin.write(text)
+          procPrimary.stdin.end()
+          await procPrimary.exited.catch(() => {})
+        }
+      }
     }
     if (which("xsel")) {
       console.log("clipboard: using xsel")
-      return (text: string) => writeWithStdin(["xsel", "--clipboard", "--input"], text)
+      return async (text: string) => {
+        const config = await AppRuntime.runPromise(Config.Service.use((cfg) => cfg.get())).catch(
+          () => ({}) as Config.Info,
+        )
+        const enablePrimary = config.clipboard?.linux?.enablePrimaryCopy ?? false
+        const proc = Process.spawn(["xsel", "--clipboard", "--input"], {
+          stdin: "pipe",
+          stdout: "ignore",
+          stderr: "ignore",
+        })
+        if (!proc.stdin) return
+        proc.stdin.write(text)
+        proc.stdin.end()
+        await proc.exited.catch(() => {})
+        if (enablePrimary) {
+          const procPrimary = Process.spawn(["xsel", "--primary", "--input"], {
+            stdin: "pipe",
+            stdout: "ignore",
+            stderr: "ignore",
+          })
+          if (!procPrimary.stdin) return
+          procPrimary.stdin.write(text)
+          procPrimary.stdin.end()
+          await procPrimary.exited.catch(() => {})
+        }
+      }
     }
   }
 
   if (os === "win32") {
     console.log("clipboard: using powershell")
-    return (text: string) =>
+    return async (text: string) => {
       // Pipe via stdin to avoid PowerShell string interpolation ($env:FOO, $(), etc.)
-      writeWithStdin(
+      const proc = Process.spawn(
         [
           "powershell.exe",
           "-NonInteractive",
@@ -161,8 +222,18 @@ const getCopyMethod = lazy(async () => {
           "-Command",
           "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
         ],
-        text,
+        {
+          stdin: "pipe",
+          stdout: "ignore",
+          stderr: "ignore",
+        },
       )
+
+      if (!proc.stdin) return
+      proc.stdin.write(text)
+      proc.stdin.end()
+      await proc.exited.catch(() => {})
+    }
   }
 
   console.log("clipboard: no native support")
