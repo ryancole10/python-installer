@@ -580,24 +580,75 @@ accountTokenIt.instance("resolves env templates in account config with account t
   }),
 )
 
-it.instance("validates config schema and throws on invalid fields", () =>
+it.instance("handles invalid schema gracefully without crashing", () =>
   Effect.gen(function* () {
     const test = yield* TestInstance
     yield* writeConfigEffect(test.directory, {
       $schema: "https://opencode.ai/config.json",
+      model: "test/model",
       invalid_field: "should cause error",
     })
-    const exit = yield* Config.use.get().pipe(Effect.exit)
-    expect(Exit.isFailure(exit)).toBe(true)
+    const config = yield* Config.use.get()
+    expect(config.model).toBe("test/model")
+    expect("invalid_field" in config).toBe(false)
   }),
 )
 
-it.instance("throws error for invalid JSON", () =>
+it.instance("handles invalid JSON gracefully without crashing", () =>
   Effect.gen(function* () {
     const test = yield* TestInstance
     yield* AppFileSystem.use.writeWithDirs(path.join(test.directory, "opencode.json"), "{ invalid json }")
-    const exit = yield* Config.use.get().pipe(Effect.exit)
-    expect(Exit.isFailure(exit)).toBe(true)
+    const config = yield* Config.use.get()
+    expect(config.username).toBeDefined()
+  }),
+)
+
+it.instance("handles invalid JSONC syntax gracefully without crashing", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* AppFileSystem.use.writeWithDirs(
+      path.join(test.directory, "opencode.jsonc"),
+      `{
+        // comment
+        "model": "test/model",
+        "username": "testuser",`,
+    )
+    const config = yield* Config.use.get()
+    expect(config.username).toBeDefined()
+  }),
+)
+
+it.instance("skips bad config file but merges others", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* AppFileSystem.use.writeWithDirs(
+      path.join(test.directory, "opencode.json"),
+      JSON.stringify({
+        $schema: "https://opencode.ai/config.json",
+        model: "global/model",
+        username: "globaluser",
+      }),
+    )
+    yield* AppFileSystem.use.writeWithDirs(
+      path.join(test.directory, "opencode.jsonc"),
+      "{ invalid json }",
+    )
+    const config = yield* Config.use.get()
+    expect(config.model).toBe("global/model")
+    expect(config.username).toBe("globaluser")
+  }),
+)
+
+it.instance("handles plugin resolution failure gracefully", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* writeConfigEffect(test.directory, {
+      $schema: "https://opencode.ai/config.json",
+      model: "has-plugin",
+      plugin: ["./non-existent-plugin.ts"],
+    })
+    const config = yield* Config.use.get()
+    expect(config.model).toBe("has-plugin")
   }),
 )
 
