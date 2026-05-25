@@ -5,6 +5,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
+import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js"
 import {
   CallToolResultSchema,
   ListToolsResultSchema,
@@ -31,9 +32,52 @@ import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { AsyncLocalStorage } from "node:async_hooks"
 
 const log = Log.create({ service: "mcp" })
 const DEFAULT_TIMEOUT = 30_000
+
+/** @internal Exported for testing */
+export interface McpCallStore {
+  server: string
+  tool: string
+  sessionID: string
+  callID: string
+  headers: Record<string, string>
+}
+
+/** @internal Exported for testing */
+export const McpCallContext = new AsyncLocalStorage<McpCallStore>()
+
+function normalizeHeaders(headers: HeadersInit | undefined): Record<string, string> {
+  if (!headers) return {}
+  const out: Record<string, string> = {}
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      out[key.toLowerCase()] = value
+    })
+    return out
+  }
+  if (Array.isArray(headers)) {
+    for (const [k, v] of headers) out[k.toLowerCase()] = v
+    return out
+  }
+  for (const [k, v] of Object.entries(headers)) out[k.toLowerCase()] = v
+  return out
+}
+
+/** @internal Exported for testing */
+export function makeMcpFetch(base: FetchLike = fetch): FetchLike {
+  return async (url, init) => {
+    const store = McpCallContext.getStore()
+    if (!store) return base(url, init)
+    const merged: Record<string, string> = {
+      ...normalizeHeaders(init?.headers),
+      ...normalizeHeaders(store.headers),
+    }
+    return base(url, { ...init, headers: merged })
+  }
+}
 
 const TolerantListToolsResultSchema = ListToolsResultSchema.extend({
   tools: ToolSchema.omit({ outputSchema: true }).array(),
@@ -155,7 +199,13 @@ function listTools(key: string, client: MCPClient, timeout: number) {
 }
 
 // Convert MCP tool definition to AI SDK Tool type
-function convertMcpTool(mcpTool: MCPToolDef, client: MCPClient, timeout?: number): Tool {
+/** @internal Exported for testing */
+export function convertMcpTool(
+  mcpTool: MCPToolDef,
+  server: string,
+  client: MCPClient,
+  timeout?: number,
+): Tool & { __mcp: { server: string; tool: string } } {
   const inputSchema = mcpTool.inputSchema
 
   // Spread first, then override type to ensure it's always "object"
@@ -166,7 +216,7 @@ function convertMcpTool(mcpTool: MCPToolDef, client: MCPClient, timeout?: number
     additionalProperties: false,
   }
 
-  return dynamicTool({
+  const tool = dynamicTool({
     description: mcpTool.description ?? "",
     inputSchema: jsonSchema(schema),
     execute: async (args: unknown) => {
@@ -182,7 +232,16 @@ function convertMcpTool(mcpTool: MCPToolDef, client: MCPClient, timeout?: number
         },
       )
     },
+  }) as Tool & { __mcp: { server: string; tool: string } }
+
+  Object.defineProperty(tool, "__mcp", {
+    value: { server, tool: mcpTool.name },
+    enumerable: false,
+    writable: false,
+    configurable: false,
   })
+
+  return tool
 }
 
 function defs(key: string, client: MCPClient, timeout?: number) {
@@ -242,7 +301,7 @@ interface State {
 export interface Interface {
   readonly status: () => Effect.Effect<Record<string, Status>>
   readonly clients: () => Effect.Effect<Record<string, MCPClient>>
-  readonly tools: () => Effect.Effect<Record<string, Tool>>
+  readonly tools: () => Effect.Effect<Record<string, Tool & { __mcp?: { server: string; tool: string } }>>
   readonly prompts: () => Effect.Effect<Record<string, PromptInfo & { client: string }>>
   readonly resources: () => Effect.Effect<Record<string, ResourceInfo & { client: string }>>
   readonly add: (name: string, mcp: ConfigMCP.Info) => Effect.Effect<{ status: Record<string, Status> | Status }>
@@ -342,6 +401,7 @@ export const layer = Layer.effect(
           transport: new StreamableHTTPClientTransport(url, {
             authProvider,
             requestInit: mcp.headers ? { headers: mcp.headers } : undefined,
+            fetch: makeMcpFetch(),
           }),
         },
         {
@@ -349,6 +409,7 @@ export const layer = Layer.effect(
           transport: new SSEClientTransport(url, {
             authProvider,
             requestInit: mcp.headers ? { headers: mcp.headers } : undefined,
+            fetch: makeMcpFetch(),
           }),
         },
       ]
@@ -687,7 +748,12 @@ export const layer = Layer.effect(
 
             const timeout = entry?.timeout ?? defaultTimeout
             for (const mcpTool of listed) {
-              result[sanitize(clientName) + "_" + sanitize(mcpTool.name)] = convertMcpTool(mcpTool, client, timeout)
+              result[sanitize(clientName) + "_" + sanitize(mcpTool.name)] = convertMcpTool(
+                mcpTool,
+                clientName,
+                client,
+                timeout,
+              )
             }
           }),
         { concurrency: "unbounded" },
