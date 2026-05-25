@@ -35,6 +35,8 @@ export const Event = {
 export const PRUNE_MINIMUM = 20_000
 export const PRUNE_PROTECT = 40_000
 const TOOL_OUTPUT_MAX_CHARS = 2_000
+const RECENT_TAIL_AUDIT_MAX_CHARS = 4_000
+const RECENT_TAIL_AUDIT_PART_MAX_CHARS = 1_000
 const PRUNE_PROTECTED_TOOLS = ["skill"]
 const DEFAULT_TAIL_TURNS = 2
 const MIN_PRESERVE_RECENT_TOKENS = 2_000
@@ -61,7 +63,7 @@ const SUMMARY_TEMPLATE = `Output exactly the Markdown structure shown inside <te
 - [decision and why, or "(none)"]
 
 ## Next Steps
-- [ordered next actions or "(none)"]
+- [ordered unfinished future actions or "(none)"]
 
 ## Critical Context
 - [important technical facts, errors, open questions, or "(none)"]
@@ -74,6 +76,8 @@ Rules:
 - Keep every section, even when empty.
 - Use terse bullets, not prose paragraphs.
 - Preserve exact file paths, commands, error strings, and identifiers when known.
+- Next Steps must contain only unfinished future actions.
+- If recent preserved-tail audit says a task was completed, move it out of Next Steps.
 - Do not mention the summary process or that context was compacted.`
 type Turn = {
   start: number
@@ -120,7 +124,7 @@ function completedCompactions(messages: MessageV2.WithParts[]) {
   })
 }
 
-function buildPrompt(input: { previousSummary?: string; context: string[] }) {
+function buildPrompt(input: { previousSummary?: string; context: string[]; tail: MessageV2.WithParts[] }) {
   const anchor = input.previousSummary
     ? [
         "Update the anchored summary below using the conversation history above.",
@@ -130,7 +134,40 @@ function buildPrompt(input: { previousSummary?: string; context: string[] }) {
         "</previous-summary>",
       ].join("\n")
     : "Create a new anchored summary from the conversation history above."
-  return [anchor, SUMMARY_TEMPLATE, ...input.context].join("\n\n")
+  return [anchor, SUMMARY_TEMPLATE, recentTailAudit(input.tail), ...input.context].filter(Boolean).join("\n\n")
+}
+
+function recentTailAudit(messages: MessageV2.WithParts[]) {
+  const text = messages
+    .flatMap((msg) => {
+      const parts = msg.parts
+        .flatMap(recentTailPartText)
+        .map((part) => truncate(part.trim(), RECENT_TAIL_AUDIT_PART_MAX_CHARS))
+        .filter(Boolean)
+      if (!parts.length) return []
+      return [`### ${msg.info.role}\n${parts.join("\n")}`]
+    })
+    .join("\n\n")
+  if (!text) return undefined
+  return [
+    "<recent-preserved-tail-audit>",
+    "Use this text-only view only to reconcile Done, In Progress, Blocked, and Next Steps. Do not copy it wholesale into the summary.",
+    truncate(text, RECENT_TAIL_AUDIT_MAX_CHARS),
+    "</recent-preserved-tail-audit>",
+  ].join("\n")
+}
+
+function recentTailPartText(part: MessageV2.Part) {
+  if (part.type === "text") return [part.text]
+  if (part.type !== "tool") return []
+  if (part.state.status === "completed") return [`tool:${part.tool}\n${part.state.title}\n${part.state.output}`]
+  if (part.state.status === "error") return [`tool:${part.tool} error\n${part.state.error}`]
+  return []
+}
+
+function truncate(text: string, max: number) {
+  if (text.length <= max) return text
+  return `${text.slice(0, max).trimEnd()}\n[truncated]`
 }
 
 function preserveRecentBudget(input: { cfg: Config.Info; model: Provider.Model }) {
@@ -248,10 +285,10 @@ export const layer = Layer.effect(
       model: Provider.Model
     }) {
       const limit = input.cfg.compaction?.tail_turns ?? DEFAULT_TAIL_TURNS
-      if (limit <= 0) return { head: input.messages, tail_start_id: undefined }
+      if (limit <= 0) return { head: input.messages, tail: [], tail_start_id: undefined }
       const budget = preserveRecentBudget({ cfg: input.cfg, model: input.model })
       const all = turns(input.messages)
-      if (!all.length) return { head: input.messages, tail_start_id: undefined }
+      if (!all.length) return { head: input.messages, tail: [], tail_start_id: undefined }
       const recent = all.slice(-limit)
       const sizes = yield* Effect.forEach(
         recent,
@@ -286,9 +323,10 @@ export const layer = Layer.effect(
         break
       }
 
-      if (!keep || keep.start === 0) return { head: input.messages, tail_start_id: undefined }
+      if (!keep || keep.start === 0) return { head: input.messages, tail: [], tail_start_id: undefined }
       return {
         head: input.messages.slice(0, keep.start),
+        tail: input.messages.slice(keep.start),
         tail_start_id: keep.id,
       }
     })
@@ -400,7 +438,7 @@ export const layer = Layer.effect(
         { sessionID: input.sessionID },
         { context: [], prompt: undefined },
       )
-      const nextPrompt = compacting.prompt ?? buildPrompt({ previousSummary, context: compacting.context })
+      const nextPrompt = compacting.prompt ?? buildPrompt({ previousSummary, context: compacting.context, tail: selected.tail })
       const msgs = structuredClone(selected.head)
       yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
       const modelMessages = yield* MessageV2.toModelMessagesEffect(msgs, model, {
