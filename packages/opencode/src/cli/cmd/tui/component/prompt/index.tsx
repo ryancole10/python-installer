@@ -59,7 +59,14 @@ import { DialogWorkspaceUnavailable } from "../dialog-workspace-unavailable"
 import { useArgs } from "@tui/context/args"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { type WorkspaceStatus } from "../workspace-label"
-import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useLeaderActive, useOpencodeKeymap } from "../../keymap"
+import {
+  OPENCODE_BASE_MODE,
+  useBindings,
+  useCommandShortcut,
+  useCommandSlashes,
+  useLeaderActive,
+  useOpencodeKeymap,
+} from "../../keymap"
 import { useTuiConfig } from "../../context/tui-config"
 
 export type PromptProps = {
@@ -151,6 +158,7 @@ export function Prompt(props: PromptProps) {
   const history = usePromptHistory()
   const stash = usePromptStash()
   const keymap = useOpencodeKeymap()
+  const slashCommands = useCommandSlashes()
   const agentShortcut = useCommandShortcut("agent.cycle")
   const paletteShortcut = useCommandShortcut("command.palette.show")
   const renderer = useRenderer()
@@ -1136,6 +1144,8 @@ export function Prompt(props: PromptProps) {
           ]
         : []
 
+    const slash = parseSlashCommand(inputText)
+
     if (store.mode === "shell") {
       void sdk.client.session.shell({
         sessionID,
@@ -1147,25 +1157,13 @@ export function Prompt(props: PromptProps) {
         command: inputText,
       })
       setStore("mode", "normal")
-    } else if (
-      inputText.startsWith("/") &&
-      iife(() => {
-        const firstLine = inputText.split("\n")[0]
-        const command = firstLine.split(" ")[0].slice(1)
-        return sync.data.command.some((x) => x.name === command)
-      })
-    ) {
-      // Parse command from first line, preserve multi-line content in arguments
-      const firstLineEnd = inputText.indexOf("\n")
-      const firstLine = firstLineEnd === -1 ? inputText : inputText.slice(0, firstLineEnd)
-      const [command, ...firstLineArgs] = firstLine.split(" ")
-      const restOfInput = firstLineEnd === -1 ? "" : inputText.slice(firstLineEnd + 1)
-      const args = firstLineArgs.join(" ") + (restOfInput ? "\n" + restOfInput : "")
-
+    } else if (slash && slashCommand(slash.name)?.input) {
+      slashCommand(slash.name)?.onSelect()
+    } else if (slash && sync.data.command.some((x) => x.name === slash.name)) {
       void sdk.client.session.command({
         sessionID,
-        command: command.slice(1),
-        arguments: args,
+        command: slash.name,
+        arguments: slash.arguments,
         agent: agent.name,
         model: `${selectedModel.providerID}/${selectedModel.modelID}`,
         messageID,
@@ -1223,6 +1221,22 @@ export function Prompt(props: PromptProps) {
     }
     input.clear()
     return true
+  }
+
+  function parseSlashCommand(text: string) {
+    if (!text.startsWith("/")) return
+    const firstLineEnd = text.indexOf("\n")
+    const firstLine = firstLineEnd === -1 ? text : text.slice(0, firstLineEnd)
+    const [command, ...firstLineArgs] = firstLine.split(" ")
+    const restOfInput = firstLineEnd === -1 ? "" : text.slice(firstLineEnd + 1)
+    return {
+      name: command.slice(1),
+      arguments: firstLineArgs.join(" ") + (restOfInput ? "\n" + restOfInput : ""),
+    }
+  }
+
+  function slashCommand(name: string) {
+    return slashCommands().find((item) => item.name === name || item.aliases?.includes(`/${name}`))
   }
   const exit = useExit()
 
