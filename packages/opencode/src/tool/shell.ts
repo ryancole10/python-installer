@@ -627,6 +627,16 @@ export const ShellTool = Tool.define(
                   if (!containsPath(cwd, instanceCtx)) scan.dirs.add(cwd)
                   yield* ask(ctx, scan)
                 }),
+              ).pipe(
+                Effect.timeoutOrElse({
+                  duration: "10 seconds",
+                  orElse: () =>
+                    Effect.gen(function* () {
+                      yield* Effect.logWarning(
+                        "Shell command scan/ask phase timed out after 10 seconds; continuing execution without completing that work, so results may be incomplete.",
+                      )
+                    }),
+                }),
               )
 
               return yield* run(
