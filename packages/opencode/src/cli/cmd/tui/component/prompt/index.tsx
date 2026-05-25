@@ -396,7 +396,13 @@ export function Prompt(props: PromptProps) {
         if (!args.agent) local.agent.set(msg.agent)
         if (msg.model) {
           local.model.set(msg.model)
-          local.model.variant.set(msg.model.variant)
+          const configured = local.model.variant.configured()
+          if (!msg.model.variant || msg.model.variant === configured) {
+            local.model.variant.clear()
+          }
+          if (msg.model.variant && msg.model.variant !== configured) {
+            local.model.variant.set(msg.model.variant)
+          }
         }
       }
     }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "./model-variant"
+import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "../../src/util/model-variant"
 
 describe("model variant", () => {
   test("resolves configured agent variant when model matches", () => {
@@ -82,5 +82,18 @@ describe("model variant", () => {
     })
 
     expect(value).toBe("low")
+  })
+
+  test("cycles through all variants from explicit selection", () => {
+    const variants = ["low", "high", "xhigh"]
+    const first = cycleModelVariant({ variants, selected: undefined, configured: undefined })
+    const second = cycleModelVariant({ variants, selected: first, configured: undefined })
+    const third = cycleModelVariant({ variants, selected: second, configured: undefined })
+    const fourth = cycleModelVariant({ variants, selected: third, configured: undefined })
+
+    expect(first).toBe("low")
+    expect(second).toBe("high")
+    expect(third).toBe("xhigh")
+    expect(fourth).toBeUndefined()
   })
 })
