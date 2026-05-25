@@ -11,6 +11,14 @@ import { useBindings, useOpencodeModeStack } from "../../keymap"
 
 const QUESTION_MODE = "question"
 
+export function questionPromptTabState(input: { current: number; next: number; editing: boolean }) {
+  return {
+    tab: input.next,
+    selected: 0,
+    editing: input.next === input.current ? input.editing : false,
+  }
+}
+
 export function QuestionPrompt(props: { request: QuestionRequest }) {
   const sdk = useSDK()
   const { theme } = useTheme()
@@ -95,8 +103,7 @@ export function QuestionPrompt(props: { request: QuestionRequest }) {
   }
 
   function selectTab(index: number) {
-    setStore("tab", index)
-    setStore("selected", 0)
+    setStore(questionPromptTabState({ current: store.tab, next: index, editing: store.editing }))
   }
 
   function selectOption() {
