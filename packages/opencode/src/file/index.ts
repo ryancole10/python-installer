@@ -375,7 +375,7 @@ export const layer = Layer.effect(
 
         next.dirs = Array.from(dirs).toSorted()
       } else {
-        const files = yield* rg.files({ cwd: ctx.directory }).pipe(
+        const files = yield* rg.files({ cwd: ctx.directory, follow: true }).pipe(
           Stream.runCollect,
           Effect.map((chunk) => [...chunk]),
         )
