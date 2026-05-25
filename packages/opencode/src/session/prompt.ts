@@ -1274,7 +1274,8 @@ export const layer = Layer.effect(
             lastAssistant?.finish &&
             !["tool-calls"].includes(lastAssistant.finish) &&
             !hasToolCalls &&
-            lastUser.id < lastAssistant.id
+            (lastUser.time.created < lastAssistant.time.created ||
+              (lastUser.time.created === lastAssistant.time.created && lastUser.id < lastAssistant.id))
           ) {
             const orphan = lastAssistantMsg?.parts.find(
               (part): part is MessageV2.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
@@ -1414,7 +1415,12 @@ export const layer = Layer.effect(
 
             if (step > 1 && lastFinished) {
               for (const m of msgs) {
-                if (m.info.role !== "user" || m.info.id <= lastFinished.id) continue
+                if (
+                  m.info.role !== "user" ||
+                  m.info.time.created < lastFinished.time.created ||
+                  (m.info.time.created === lastFinished.time.created && m.info.id <= lastFinished.id)
+                )
+                  continue
                 for (const p of m.parts) {
                   if (p.type !== "text" || p.ignored || p.synthetic) continue
                   if (!p.text.trim()) continue
