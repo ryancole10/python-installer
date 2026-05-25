@@ -90,6 +90,7 @@ import { SessionRetry } from "@/session/retry"
 import { getRevertDiffFiles } from "../../util/revert-diff"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { PathFormatterProvider, usePathFormatter } from "../../context/path-format"
+import { StickyUserPrompt } from "./sticky-prompt"
 
 addDefaultParsers(parsers.parsers)
 
@@ -1092,6 +1093,96 @@ export function Session() {
   // snap to bottom when session changes
   createEffect(on(() => route.sessionID, toBottom))
 
+  const [stickyUserID, setStickyUserID] = createSignal<string>()
+  const [stickyExpanded, setStickyExpanded] = createSignal(false)
+  const stickyPromptEnabled = createMemo(() => kv.get("sticky_prompt_enabled", true))
+  const userMessageIDs = createMemo(
+    () =>
+      new Set(
+        messages()
+          .filter((message) => message.role === "user")
+          .map((x) => x.id),
+      ),
+  )
+  const stickyTurn = createMemo(() => {
+    const userID = stickyUserID()
+    if (!userID) return
+    const user = messages().find((message): message is UserMessage => message.id === userID && message.role === "user")
+    if (!user) return
+    const assistant = messages().find(
+      (message): message is AssistantMessage => message.role === "assistant" && message.parentID === user.id,
+    )
+    const fallbackAssistant = messages()
+      .slice(messages().findIndex((message) => message.id === user.id) + 1)
+      .find((message): message is AssistantMessage => message.role === "assistant")
+    const target = assistant ?? fallbackAssistant
+    if (!target) return
+    return {
+      user,
+      parts: sync.data.part[user.id] ?? [],
+      target,
+    }
+  })
+
+  createEffect(
+    on(stickyUserID, () => {
+      setStickyExpanded(false)
+    }),
+  )
+
+  function messageContentY(child: { y: number }) {
+    return scroll.scrollTop + child.y - scroll.viewport.y
+  }
+
+  function syncStickyUser() {
+    if (!stickyPromptEnabled()) {
+      if (stickyUserID()) setStickyUserID(undefined)
+      return
+    }
+    if (!scroll || scroll.isDestroyed) return
+    const users = scroll
+      .getChildren()
+      .filter((child) => {
+        if (!child.id) return false
+        return userMessageIDs().has(child.id)
+      })
+      .map((child) => ({ child, contentY: messageContentY(child) }))
+      .sort((left, right) => left.contentY - right.contentY)
+    const current = users.findLast((item) => item.contentY + item.child.height <= scroll.scrollTop + 1)
+    if (stickyUserID() === current?.child.id) return
+    setStickyUserID(current?.child.id)
+  }
+
+  function scrollNodeToTop(node: { y: number }, offset = 0) {
+    const delta = node.y - scroll.viewport.y
+    scroll.scrollBy(delta - offset)
+  }
+
+  function scrollToAssistantStart(turn: NonNullable<ReturnType<typeof stickyTurn>>) {
+    requestAnimationFrame(() => {
+      if (!scroll || scroll.isDestroyed) return
+      const parts = sync.data.part[turn.target.id] ?? []
+      const text = parts.find((part) => part.type === "text" && part.text.trim())
+      const target =
+        (text ? scroll.getChildren().find((child) => child.id === "text-" + text.id) : undefined) ??
+        scroll.getChildren().find((child) => {
+          if (!child.id?.startsWith("text-")) return false
+          return parts.some((part) => child.id === "text-" + part.id)
+        })
+      if (target) scrollNodeToTop(target)
+    })
+  }
+
+  let stickySyncScheduled = false
+  function scheduleStickyUserSync() {
+    if (stickySyncScheduled) return
+    stickySyncScheduled = true
+    requestAnimationFrame(() => {
+      stickySyncScheduled = false
+      syncStickyUser()
+    })
+  }
+
   return (
     <PathFormatterProvider path={session()?.directory}>
       <context.Provider
@@ -1115,6 +1206,19 @@ export function Session() {
         <box flexDirection="row" flexGrow={1} minHeight={0}>
           <box flexGrow={1} minHeight={0} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1}>
             <Show when={session()}>
+              <Show when={stickyPromptEnabled() && stickyTurn()}>
+                {(turn) => (
+                  <StickyUserPrompt
+                    turn={turn()}
+                    expanded={stickyExpanded()}
+                    width={contentWidth()}
+                    showTimestamps={showTimestamps()}
+                    color={local.agent.color(turn().user.agent)}
+                    onExpand={() => setStickyExpanded((prev) => !prev)}
+                    onJump={() => scrollToAssistantStart(turn())}
+                  />
+                )}
+              </Show>
               <scrollbox
                 ref={(r) => (scroll = r)}
                 viewportOptions={{
@@ -1132,6 +1236,7 @@ export function Session() {
                 stickyStart="bottom"
                 flexGrow={1}
                 scrollAcceleration={scrollAcceleration()}
+                renderBefore={scheduleStickyUserSync}
               >
                 <box height={1} />
                 <For each={messages()}>
