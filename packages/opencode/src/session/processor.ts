@@ -78,6 +78,8 @@ interface ProcessorContext extends Input {
   needsCompaction: boolean
   currentText: MessageV2.TextPart | undefined
   reasoningMap: Record<string, MessageV2.ReasoningPart>
+  // partIDs created during the current attempt; cleared on retry.
+  attemptParts: PartID[]
 }
 
 type StreamEvent = LLMEvent
@@ -118,6 +120,7 @@ export const layer = Layer.effect(
         needsCompaction: false,
         currentText: undefined,
         reasoningMap: {},
+        attemptParts: [],
       }
       let aborted = false
       const slog = log.clone().tag("session.id", input.sessionID).tag("messageID", input.assistantMessage.id)
@@ -323,6 +326,7 @@ export const layer = Layer.effect(
               time: { start: Date.now() },
               metadata: value.providerMetadata,
             }
+            ctx.attemptParts.push(ctx.reasoningMap[value.id].id)
             yield* session.updatePart(ctx.reasoningMap[value.id])
             return
 
@@ -560,6 +564,20 @@ export const layer = Layer.effect(
               usage: value.usage ?? new Usage({}),
               metadata: value.providerMetadata,
             })
+            // Detect stream truncation: the AI SDK reports the unmapped
+            // fallback reason when the upstream provider stream ends without a
+            // proper stop_reason. No usage and no output means the connection
+            // was cut mid-generation, which is a transient failure that should
+            // be retried.
+            if (value.reason === "unknown" && usage.tokens.output === 0) {
+              return yield* Effect.fail(
+                new MessageV2.APIError({
+                  message: "Provider stream ended without a stop reason",
+                  isRetryable: true,
+                  metadata: { code: "EmptyOther" },
+                }),
+              )
+            }
             if (!ctx.assistantMessage.summary) {
               // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
               if (flags.experimentalEventSystem) {
@@ -635,6 +653,7 @@ export const layer = Layer.effect(
               time: { start: Date.now() },
               metadata: value.providerMetadata,
             }
+            ctx.attemptParts.push(ctx.currentText.id)
             yield* session.updatePart(ctx.currentText)
             return
 
@@ -686,6 +705,21 @@ export const layer = Layer.effect(
           case "finish":
             return
         }
+      })
+
+      // Discards parts persisted during the failed attempt so a successful
+      // retry replaces rather than appends to the truncated content.
+      const discardAttempt = Effect.fn("SessionProcessor.discardAttempt")(function* () {
+        for (const partID of ctx.attemptParts) {
+          yield* session.removePart({
+            sessionID: ctx.sessionID,
+            messageID: ctx.assistantMessage.id,
+            partID,
+          })
+        }
+        ctx.attemptParts = []
+        ctx.currentText = undefined
+        ctx.reasoningMap = {}
       })
 
       const cleanup = Effect.fn("SessionProcessor.cleanup")(function* () {
@@ -824,7 +858,8 @@ export const layer = Layer.effect(
                         timestamp: DateTime.makeUnsafe(Date.now()),
                       })
                     : Effect.void
-                  return event.pipe(
+                  return discardAttempt().pipe(
+                    Effect.andThen(event),
                     Effect.andThen(
                       status.set(ctx.sessionID, {
                         type: "retry",
