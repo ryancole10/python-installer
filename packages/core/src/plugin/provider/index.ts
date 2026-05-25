@@ -22,6 +22,7 @@ import { OpenAIPlugin } from "./openai"
 import { OpenAICompatiblePlugin } from "./openai-compatible"
 import { OpencodePlugin } from "./opencode"
 import { OpenRouterPlugin } from "./openrouter"
+import { OrcaRouterPlugin } from "./orcarouter"
 import { PerplexityPlugin } from "./perplexity"
 import { SapAICorePlugin } from "./sap-ai-core"
 import { TogetherAIPlugin } from "./togetherai"
@@ -56,6 +57,7 @@ export const ProviderPlugins = [
   OpenAICompatiblePlugin,
   OpenAIPlugin,
   OpenRouterPlugin,
+  OrcaRouterPlugin,
   PerplexityPlugin,
   SapAICorePlugin,
   TogetherAIPlugin,
