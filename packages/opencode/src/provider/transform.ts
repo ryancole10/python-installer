@@ -1,4 +1,4 @@
-import type { ModelMessage, ToolResultPart } from "ai"
+import type { ModelMessage, TextPart, ImagePart, FilePart, ToolResultPart } from "ai"
 import { mergeDeep, unique } from "remeda"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import type * as Provider from "./provider"
@@ -431,7 +431,47 @@ function unsupportedParts(msgs: ModelMessage[], model: Provider.Model): ModelMes
   })
 }
 
-export function message(msgs: ModelMessage[], model: Provider.Model, options: Record<string, unknown>) {
+// Injects cache_control on content blocks for openai-compatible providers routing to
+// Anthropic-capable backends (e.g. Bifrost, LiteLLM, Databricks).
+// Unlike applyCaching (which mutates messages in-place), this returns a remapped array
+// with new message objects so that string system/user content is converted to block arrays —
+// proxies only honour cache_control when it is on the block itself, not a top-level field.
+function applyCompatCaching(msgs: ModelMessage[]): ModelMessage[] {
+  const cacheOpt = { openaiCompatible: { cache_control: { type: "ephemeral" } } }
+  const system = msgs.filter((msg) => msg.role === "system").slice(0, 2)
+  const final = msgs.filter((msg) => msg.role !== "system").slice(-2)
+
+  return msgs.map((msg) => {
+    if (!unique([...system, ...final]).includes(msg)) return msg
+
+    if (msg.role === "system") {
+      // @ai-sdk types system content as string; cast is intentional — proxies serialise block arrays correctly
+      return { ...msg, content: [{ type: "text" as const, text: msg.content, providerOptions: cacheOpt }] } as unknown as ModelMessage
+    }
+
+    if (msg.role === "user") {
+      const parts: Array<TextPart | ImagePart | FilePart> =
+        typeof msg.content === "string"
+          ? [{ type: "text" as const, text: msg.content }]
+          : Array.isArray(msg.content)
+            ? [...msg.content]
+            : []
+      if (parts.length === 0) return msg
+      parts[parts.length - 1] = { ...parts[parts.length - 1], providerOptions: mergeDeep(parts[parts.length - 1].providerOptions ?? {}, cacheOpt) }
+      return { ...msg, content: parts } as ModelMessage
+    }
+
+    // assistant/tool messages in targets are intentionally skipped
+    return msg
+  })
+}
+
+export function message(
+  msgs: ModelMessage[],
+  model: Provider.Model,
+  options: Record<string, unknown>,
+  providerOpts?: Record<string, any>,
+) {
   msgs = unsupportedParts(msgs, model)
   msgs = normalizeMessages(msgs, model, options)
   if (
@@ -443,9 +483,19 @@ export function message(msgs: ModelMessage[], model: Provider.Model, options: Re
       model.id.includes("claude") ||
       model.api.npm === "@ai-sdk/anthropic" ||
       model.api.npm === "@ai-sdk/alibaba") &&
-    model.api.npm !== "@ai-sdk/gateway"
+    model.api.npm !== "@ai-sdk/gateway" &&
+    model.api.npm !== "@ai-sdk/openai-compatible"
   ) {
     msgs = applyCaching(msgs, model)
+  }
+  // For openai-compatible providers, inject cache_control on content blocks when
+  // cacheStrategy is "bedrock" or setCacheKey is true with a bedrock/ model id.
+  if (
+    model.api.npm === "@ai-sdk/openai-compatible" &&
+    (providerOpts?.cacheStrategy === "bedrock" ||
+      (providerOpts?.setCacheKey === true && model.id.toLowerCase().includes("bedrock/")))
+  ) {
+    msgs = applyCompatCaching(msgs)
   }
 
   // Remap providerOptions keys from stored providerID to expected SDK key

@@ -293,6 +293,22 @@ const live: Layer.Layer<
                 tool: failed.toolCall.toolName,
                 error: failed.error.message,
               }),
+          ...input.model.headers,
+          ...headers,
+        },
+        maxRetries: input.retries ?? 0,
+        messages,
+        model: wrapLanguageModel({
+          model: language,
+          middleware: [
+            {
+              specificationVersion: "v3" as const,
+              async transformParams(args) {
+                if (args.type === "stream") {
+                  // @ts-expect-error
+                  args.params.prompt = ProviderTransform.message(args.params.prompt, input.model, options, item.options)
+                }
+                return args.params
               toolName: "invalid",
             }
           },
