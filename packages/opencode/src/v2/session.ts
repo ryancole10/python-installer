@@ -287,8 +287,14 @@ export const layer = Layer.effect(
             .from(SessionMessageTable)
             .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "compaction")))
             .orderBy(desc(SessionMessageTable.time_created), desc(SessionMessageTable.id))
-            .limit(1)
-            .get()
+            .all()
+            .find((row) => {
+              const message = decode(row)
+              if (message.type !== "compaction") return false
+              if (message.status === "completed") return true
+              if (message.status === "failed" || message.status === "interrupted") return false
+              return message.include !== undefined || message.summary !== ""
+            })
 
           return db
             .select()

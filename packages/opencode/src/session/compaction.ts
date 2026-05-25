@@ -4,6 +4,7 @@ import * as Session from "./session"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
 import { MessageV2 } from "./message-v2"
+import { LLM } from "./llm"
 import { Token } from "@/util/token"
 import * as Log from "@opencode-ai/core/util/log"
 import { SessionProcessor } from "./processor"
@@ -12,7 +13,7 @@ import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 import { ModelID, ProviderID } from "@/provider/schema"
-import { Effect, Layer, Context, Schema } from "effect"
+import { Cause, Effect, Layer, Context, Schema } from "effect"
 import * as DateTime from "effect/DateTime"
 import { InstanceState } from "@/effect/instance-state"
 import { isOverflow as overflow, usable } from "./overflow"
@@ -20,6 +21,8 @@ import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionEvent } from "@opencode-ai/core/session-event"
+import { SessionStatus } from "./status"
+import { errorMessage } from "@/util/error"
 
 const log = Log.create({ service: "session.compaction" })
 
@@ -221,6 +224,7 @@ export const layer = Layer.effect(
     const provider = yield* Provider.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
+    const status = yield* SessionStatus.Service
 
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: MessageV2.Assistant["tokens"]
@@ -394,19 +398,7 @@ export const layer = Layer.effect(
         cfg,
         model,
       })
-      // Allow plugins to inject context or replace compaction prompt.
-      const compacting = yield* plugin.trigger(
-        "experimental.session.compacting",
-        { sessionID: input.sessionID },
-        { context: [], prompt: undefined },
-      )
-      const nextPrompt = compacting.prompt ?? buildPrompt({ previousSummary, context: compacting.context })
       const msgs = structuredClone(selected.head)
-      yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
-      const modelMessages = yield* MessageV2.toModelMessagesEffect(msgs, model, {
-        stripMedia: true,
-        toolOutputMaxChars: TOOL_OUTPUT_MAX_CHARS,
-      })
       const ctx = yield* InstanceState.context
       const msg: MessageV2.Assistant = {
         id: MessageID.ascending(),
@@ -435,26 +427,106 @@ export const layer = Layer.effect(
         },
       }
       yield* session.updateMessage(msg)
-      const processor = yield* processors.create({
-        assistantMessage: msg,
-        sessionID: input.sessionID,
-        model,
+      const system = LLM.buildSystem({ agent, model, parts: [], user: userMessage })
+      const endCompaction = (text: string, status: "failed" | "interrupted", include?: MessageID) =>
+        flags.experimentalEventSystem
+          ? events.publish(SessionEvent.Compaction.Ended, {
+              sessionID: input.sessionID,
+              timestamp: DateTime.makeUnsafe(Date.now()),
+              text,
+              include,
+              status,
+            })
+          : Effect.void
+      const removeInterruptedSummary = Effect.gen(function* () {
+        yield* session.removeMessage({ sessionID: input.sessionID, messageID: msg.id }).pipe(Effect.ignore)
+        yield* endCompaction("Compaction interrupted", "interrupted")
+        yield* status.set(input.sessionID, { type: "idle" })
       })
-      const result = yield* processor.process({
-        user: userMessage,
-        agent,
-        sessionID: input.sessionID,
-        tools: {},
-        system: [],
-        messages: [
-          ...modelMessages,
-          {
-            role: "user",
-            content: [{ type: "text", text: nextPrompt }],
-          },
-        ],
-        model,
-      })
+      const finalizeFailedSummary = (error: unknown) =>
+        Effect.gen(function* () {
+          msg.error = MessageV2.fromError(error, { providerID: model.providerID })
+          msg.finish = "error"
+          msg.time.completed = Date.now()
+          yield* session.updateMessage(msg)
+          if (!msg.summary && flags.experimentalEventSystem) {
+            yield* events.publish(SessionEvent.Step.Failed, {
+              sessionID: input.sessionID,
+              error: {
+                type: "unknown",
+                message: errorMessage(error),
+              },
+              timestamp: DateTime.makeUnsafe(Date.now()),
+            })
+          }
+          yield* endCompaction(`Compaction failed: ${errorMessage(error)}`, "failed")
+          yield* bus.publish(Session.Event.Error, { sessionID: input.sessionID, error: msg.error })
+          yield* status.set(input.sessionID, { type: "idle" })
+        })
+      const prepared = yield* Effect.gen(function* () {
+        // Allow plugins to inject context or replace compaction prompt.
+        const compacting = yield* plugin.trigger(
+          "experimental.session.compacting",
+          { sessionID: input.sessionID },
+          { context: [], prompt: undefined },
+        )
+        const systemHeader = system[0]
+        yield* plugin.trigger(
+          "experimental.chat.system.transform",
+          { sessionID: input.sessionID, model },
+          { system },
+        )
+        LLM.rejoinSystemForCaching(system, systemHeader)
+        yield* plugin.trigger(
+          "experimental.chat.messages.transform",
+          { sessionID: input.sessionID, model: { providerID: model.providerID, modelID: model.id } },
+          { messages: msgs },
+        )
+        const messages = yield* MessageV2.toModelMessagesEffect(msgs, model, {
+          stripMedia: true,
+          toolOutputMaxChars: TOOL_OUTPUT_MAX_CHARS,
+        })
+        return {
+          messages,
+          nextPrompt: compacting.prompt ?? buildPrompt({ previousSummary, context: compacting.context }),
+        }
+      }).pipe(
+        Effect.catchCauseIf((cause) => !Cause.hasInterruptsOnly(cause), (cause) =>
+          finalizeFailedSummary(Cause.squash(cause)).pipe(Effect.as(undefined)),
+        ),
+        Effect.onInterrupt(() => removeInterruptedSummary),
+      )
+      if (!prepared) return "stop"
+      const processor = yield* processors
+        .create({
+          assistantMessage: msg,
+          sessionID: input.sessionID,
+          model,
+        })
+        .pipe(
+          Effect.catchCauseIf((cause) => !Cause.hasInterruptsOnly(cause), (cause) =>
+            finalizeFailedSummary(Cause.squash(cause)).pipe(Effect.as(undefined)),
+          ),
+          Effect.onInterrupt(() => removeInterruptedSummary),
+        )
+      if (!processor) return "stop"
+      const result = yield* processor
+        .process({
+          user: userMessage,
+          agent,
+          sessionID: input.sessionID,
+          tools: {},
+          system,
+          messages: [
+            ...prepared.messages,
+            {
+              role: "user",
+              content: [{ type: "text", text: prepared.nextPrompt }],
+            },
+          ],
+          model,
+        })
+        .pipe(Effect.onInterrupt(() => endCompaction("Compaction interrupted", "interrupted")))
 
       if (result === "compact") {
         processor.message.error = new MessageV2.ContextOverflowError({
@@ -464,6 +536,7 @@ export const layer = Layer.effect(
         }).toObject()
         processor.message.finish = "error"
         yield* session.updateMessage(processor.message)
+        yield* endCompaction(errorMessage(processor.message.error), "failed")
         return "stop"
       }
 
@@ -558,7 +631,10 @@ export const layer = Layer.effect(
         }
       }
 
-      if (processor.message.error) return "stop"
+      if (processor.message.error) {
+        yield* endCompaction(errorMessage(processor.message.error), "failed")
+        return "stop"
+      }
       if (result === "continue") {
         const summary = summaryText(
           (yield* session.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)).find(
@@ -574,6 +650,7 @@ export const layer = Layer.effect(
             timestamp: DateTime.makeUnsafe(Date.now()),
             text: summary ?? "",
             include: selected.tail_start_id,
+            status: "completed",
           })
         }
         yield* bus.publish(Event.Compacted, { sessionID: input.sessionID })
@@ -633,6 +710,7 @@ export const defaultLayer = Layer.suspend(() =>
     Layer.provide(Config.defaultLayer),
     Layer.provide(RuntimeFlags.defaultLayer),
     Layer.provide(EventV2Bridge.defaultLayer),
+    Layer.provide(SessionStatus.defaultLayer),
   ),
 )
 

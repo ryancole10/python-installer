@@ -52,6 +52,8 @@ export type WorkspaceAdapter = {
   remove(config: WorkspaceInfo): Promise<void>
   target(config: WorkspaceInfo): WorkspaceTarget | Promise<WorkspaceTarget>
 }
+/** @deprecated Use WorkspaceAdapter. */
+export type WorkspaceAdaptor = WorkspaceAdapter
 
 export type PluginInput = {
   client: ReturnType<typeof createOpencodeClient>
@@ -279,7 +281,7 @@ export interface Hooks {
     },
   ) => Promise<void>
   "experimental.chat.messages.transform"?: (
-    input: {},
+    input: { sessionID?: string; model?: { providerID: string; modelID: string } },
     output: {
       messages: {
         info: Message

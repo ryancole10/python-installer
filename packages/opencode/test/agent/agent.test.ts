@@ -1,4 +1,5 @@
 import { afterEach, expect } from "bun:test"
+import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { Cause, Effect, Exit, Layer } from "effect"
 import path from "path"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
@@ -11,8 +12,10 @@ import { Global } from "@opencode-ai/core/global"
 import { Permission } from "../../src/permission"
 import { Plugin } from "../../src/plugin"
 import { Provider } from "../../src/provider/provider"
+import { ModelID, ProviderID } from "../../src/provider/schema"
 import { Skill } from "../../src/skill"
 import { Truncate } from "../../src/tool/truncate"
+import { ProviderTest } from "../fake/provider"
 
 const agentLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
   Agent.layer.pipe(
@@ -26,6 +29,54 @@ const agentLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
 
 const it = testEffect(agentLayer())
 const scout = testEffect(agentLayer({ experimentalScout: true }))
+
+const generateHookCalls: string[] = []
+const generateModel = ProviderTest.model({ providerID: ProviderID.make("test"), id: ModelID.make("test-model") })
+const generateProvider = ProviderTest.fake({
+  model: generateModel,
+  getLanguage: () =>
+    Effect.succeed({
+      specificationVersion: "v3",
+      provider: "test",
+      modelId: "test-model",
+      supportedUrls: {},
+      doGenerate: async () => ({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ identifier: "generated", whenToUse: "when useful", systemPrompt: "be useful" }),
+          },
+        ],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 0, text: 0, reasoning: 0 },
+        },
+        warnings: [],
+      }),
+      doStream: async () => ({ stream: new ReadableStream() }),
+    } satisfies LanguageModelV3),
+})
+const generate = testEffect(
+  Agent.layer.pipe(
+    Layer.provide(
+      Layer.mock(Plugin.Service)({
+        trigger: <Name extends string, Input, Output>(name: Name, _input: Input, output: Output) =>
+          Effect.sync(() => {
+            generateHookCalls.push(name)
+            return output
+          }),
+        list: () => Effect.succeed([]),
+        init: () => Effect.void,
+      }),
+    ),
+    Layer.provide(generateProvider.layer),
+    Layer.provide(Auth.defaultLayer),
+    Layer.provide(Config.defaultLayer),
+    Layer.provide(Skill.defaultLayer),
+    Layer.provide(RuntimeFlags.defaultLayer),
+  ),
+)
 
 // Helper to evaluate permission for a tool with wildcard pattern
 function evalPerm(agent: Agent.Info | undefined, permission: string): Permission.Action | undefined {
@@ -59,6 +110,21 @@ it.instance("returns default native agents when no config", () =>
     expect(names).toContain("compaction")
     expect(names).toContain("title")
     expect(names).toContain("summary")
+  }),
+)
+
+generate.instance("does not fire chat system transform while generating agent config", () =>
+  Effect.gen(function* () {
+    generateHookCalls.length = 0
+    const agent = yield* Agent.Service.use((svc) =>
+      svc.generate({
+        description: "make a generated agent",
+        model: { providerID: generateModel.providerID, modelID: generateModel.id },
+      }),
+    ).pipe(Effect.orDie)
+
+    expect(agent.identifier).toBe("generated")
+    expect(generateHookCalls).not.toContain("experimental.chat.system.transform")
   }),
 )
 

@@ -18090,6 +18090,10 @@
               },
               "include": {
                 "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": ["completed", "failed", "interrupted"]
               }
             },
             "required": ["timestamp", "sessionID", "text"],
@@ -20329,6 +20333,10 @@
               },
               "include": {
                 "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": ["completed", "failed", "interrupted"]
               }
             },
             "required": ["timestamp", "sessionID", "text"],
@@ -21485,6 +21493,10 @@
           },
           "include": {
             "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["completed", "failed", "interrupted"]
           },
           "id": {
             "type": "string"

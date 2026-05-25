@@ -357,6 +357,7 @@ export namespace Compaction {
       ...Base,
       text: Schema.String,
       include: Schema.String.pipe(Schema.optional),
+      status: Schema.Literals(["completed", "failed", "interrupted"]).pipe(Schema.optional),
     },
   })
   export type Ended = typeof Ended.Type

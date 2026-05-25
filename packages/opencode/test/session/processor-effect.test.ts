@@ -29,6 +29,7 @@ import { raw, reply, TestLLMServer } from "../lib/llm-server"
 import { SyncEvent } from "@/sync"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { SessionV2 } from "@/v2/session"
 
 void Log.init({ print: false })
 
@@ -518,6 +519,55 @@ it.live("session.processor effect tests do not retry unknown json errors", () =>
         expect(handle.message.error?.name).toBe("APIError")
       }),
     { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor effect tests project errors before start-step", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        yield* llm.error(400, { error: { message: "no_kv_space" } })
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "json")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "json" }],
+          tools: {},
+        })
+        const projected = yield* SessionV2.Service.use((svc) => svc.messages({ sessionID: chat.id })).pipe(
+          Effect.provide(SessionV2.layer),
+        )
+
+        expect(value).toBe("stop")
+        expect(projected.find((message) => message.type === "assistant")).toMatchObject({
+          type: "assistant",
+          finish: "error",
+          error: { message: expect.stringContaining("no_kv_space") },
+        })
+      }),
+    { git: true, config: (url) => providerCfg(url) },
   ),
 )
 
