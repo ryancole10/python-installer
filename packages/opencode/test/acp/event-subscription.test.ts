@@ -8,6 +8,7 @@ import type {
   ToolStatePending,
   ToolStateRunning,
 } from "@opencode-ai/sdk/v2"
+import { WithInstance } from "../../src/project/with-instance"
 import { provideTestInstance, tmpdir } from "../fixture/fixture"
 
 const pollUntil = async <T>(
@@ -655,7 +656,7 @@ describe("acp.agent event subscription", () => {
               .filter((u) => u.sessionId === sessionId)
               .filter((u) => isToolCallUpdate(u.update))
               .map((u) => inProgressText(u.update))
-              .filter((t) => t === "ab").length > 0,
+              .filter((t) => t === "```sh\nab\n```").length > 0,
           "final bash snapshot 'ab' never arrived",
         )
 
@@ -664,13 +665,13 @@ describe("acp.agent event subscription", () => {
           .filter((u) => isToolCallUpdate(u.update))
           .map((u) => inProgressText(u.update))
 
-        expect(snapshots).toEqual(["a", undefined, "ab"])
+        expect(snapshots).toEqual(["```sh\na\n```", undefined, "```sh\nab\n```"])
         stop()
       },
     })
   })
 
-  test("emits synthetic pending before first running update for any tool", async () => {
+  test("first tool_call reflects the tool's actual status (not a synthetic pending)", async () => {
     await using tmp = await tmpdir()
     await provideTestInstance({
       directory: tmp.path,
@@ -711,10 +712,10 @@ describe("acp.agent event subscription", () => {
           .filter((u) => u === "tool_call" || u === "tool_call_update")
         expect(types).toEqual(["tool_call", "tool_call_update", "tool_call", "tool_call_update"])
 
-        const pendings = sessionUpdates.filter(
+        const initials = sessionUpdates.filter(
           (u) => u.sessionId === sessionId && u.update.sessionUpdate === "tool_call",
         )
-        expect(pendings.every((p) => p.update.sessionUpdate === "tool_call" && p.update.status === "pending")).toBe(
+        expect(initials.every((p) => p.update.sessionUpdate === "tool_call" && p.update.status === "in_progress")).toBe(
           true,
         )
         stop()
@@ -766,10 +767,6 @@ describe("acp.agent event subscription", () => {
         )
 
         const update = completedToolUpdate(sessionUpdates, sessionId, "call_image")
-        expect(update?.content).toContainEqual({
-          type: "content",
-          content: { type: "text", text: "Image read successfully" },
-        })
         expect(update?.content).toContainEqual({
           type: "content",
           content: { type: "image", mimeType: "image/png", data },
@@ -837,7 +834,7 @@ describe("acp.agent event subscription", () => {
         const update = completedToolUpdate(sessionUpdates, sessionId, "call_replay_image")
         expect(update?.content).toContainEqual({
           type: "content",
-          content: { type: "text", text: "Image fetched successfully" },
+          content: { type: "text", text: "```\nImage fetched successfully\n```" },
         })
         expect(update?.content).toContainEqual({
           type: "content",
@@ -917,6 +914,154 @@ describe("acp.agent event subscription", () => {
     })
   })
 
+  test("replayed bash output is deduped against the first live update with the same output", async () => {
+    await using tmp = await tmpdir()
+    await WithInstance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const { agent, controller, sessionUpdates, stop, sdk } = createFakeAgent()
+        const cwd = "/tmp/opencode-acp-test"
+        const sessionId = await agent.newSession({ cwd, mcpServers: [] } as any).then((x) => x.sessionId)
+        const input = { command: "echo hi" }
+
+        sdk.session.messages = async () => ({
+          data: [
+            {
+              info: { role: "assistant", sessionID: sessionId },
+              parts: [
+                {
+                  type: "tool",
+                  callID: "call_1",
+                  tool: "bash",
+                  state: {
+                    status: "running",
+                    input,
+                    metadata: { output: "hi\n" },
+                    time: { start: Date.now() },
+                  },
+                },
+              ],
+            },
+          ],
+        })
+
+        await agent.loadSession({ sessionId, cwd, mcpServers: [] } as any)
+        controller.push(
+          toolEvent(sessionId, cwd, {
+            callID: "call_1",
+            tool: "bash",
+            status: "running",
+            input,
+            metadata: { output: "hi\n" },
+          }),
+        )
+        await new Promise((r) => setTimeout(r, 20))
+
+        const contentTexts = sessionUpdates
+          .filter((u) => u.sessionId === sessionId)
+          .map((u) => u.update)
+          .filter((u) => "toolCallId" in u && u.toolCallId === "call_1")
+          .map((u) => inProgressText(u))
+          .filter((t): t is string => typeof t === "string")
+
+        expect(contentTexts).toEqual(["```sh\nhi\n```"])
+        stop()
+      },
+    })
+  })
+
+  test("first tool_call for an already-completed tool part carries status 'completed'", async () => {
+    await using tmp = await tmpdir()
+    await WithInstance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const { agent, sessionUpdates, stop, sdk } = createFakeAgent()
+        const cwd = "/tmp/opencode-acp-test"
+        const sessionId = await agent.newSession({ cwd, mcpServers: [] } as any).then((x) => x.sessionId)
+        const input = { command: "echo done" }
+
+        sdk.session.messages = async () => ({
+          data: [
+            {
+              info: { role: "assistant", sessionID: sessionId },
+              parts: [
+                {
+                  type: "tool",
+                  callID: "call_done",
+                  tool: "bash",
+                  state: {
+                    status: "completed",
+                    input,
+                    output: "done\n",
+                    title: "echo done",
+                    metadata: { output: "done\n" },
+                    time: { start: Date.now(), end: Date.now() },
+                  },
+                },
+              ],
+            },
+          ],
+        })
+
+        await agent.loadSession({ sessionId, cwd, mcpServers: [] } as any)
+        await new Promise((r) => setTimeout(r, 20))
+
+        const initial = sessionUpdates
+          .filter((u) => u.sessionId === sessionId)
+          .map((u) => u.update)
+          .find((u) => u.sessionUpdate === "tool_call" && "toolCallId" in u && u.toolCallId === "call_done")
+        expect(initial).toBeDefined()
+        expect((initial as any).status).toBe("completed")
+        stop()
+      },
+    })
+  })
+
+  test("first tool_call for an already-errored tool part carries status 'failed'", async () => {
+    await using tmp = await tmpdir()
+    await WithInstance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const { agent, sessionUpdates, stop, sdk } = createFakeAgent()
+        const cwd = "/tmp/opencode-acp-test"
+        const sessionId = await agent.newSession({ cwd, mcpServers: [] } as any).then((x) => x.sessionId)
+        const input = { command: "false" }
+
+        sdk.session.messages = async () => ({
+          data: [
+            {
+              info: { role: "assistant", sessionID: sessionId },
+              parts: [
+                {
+                  type: "tool",
+                  callID: "call_err",
+                  tool: "bash",
+                  state: {
+                    status: "error",
+                    input,
+                    error: "exit code 1",
+                    time: { start: Date.now(), end: Date.now() },
+                  },
+                },
+              ],
+            },
+          ],
+        })
+
+        await agent.loadSession({ sessionId, cwd, mcpServers: [] } as any)
+        await new Promise((r) => setTimeout(r, 20))
+
+        const initial = sessionUpdates
+          .filter((u) => u.sessionId === sessionId)
+          .map((u) => u.update)
+          .find((u) => u.sessionUpdate === "tool_call" && "toolCallId" in u && u.toolCallId === "call_err")
+        expect(initial).toBeDefined()
+        expect((initial as any).status).toBe("failed")
+        stop()
+      },
+    })
+  })
+
   test("clears bash snapshot marker on pending state", async () => {
     await using tmp = await tmpdir()
     await provideTestInstance({
@@ -960,7 +1105,7 @@ describe("acp.agent event subscription", () => {
               .filter((u) => u.sessionId === sessionId)
               .filter((u) => isToolCallUpdate(u.update))
               .map((u) => inProgressText(u.update))
-              .filter((t) => t === "a").length >= 2,
+              .filter((t) => t === "```sh\na\n```").length >= 2,
           "expected two 'a' bash snapshots after pending reset",
         )
 
@@ -969,7 +1114,124 @@ describe("acp.agent event subscription", () => {
           .filter((u) => isToolCallUpdate(u.update))
           .map((u) => inProgressText(u.update))
 
-        expect(snapshots).toEqual(["a", "a"])
+        expect(snapshots).toEqual(["```sh\na\n```", "```sh\na\n```"])
+        stop()
+      },
+    })
+  })
+
+  test("isolates bash snapshot state across concurrent sessions with the same callID", async () => {
+    await using tmp = await tmpdir()
+    await WithInstance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const { agent, controller, sessionUpdates, stop } = createFakeAgent()
+        const cwd = "/tmp/opencode-acp-test"
+        const sessionA = await agent.newSession({ cwd, mcpServers: [] } as any).then((x) => x.sessionId)
+        const sessionB = await agent.newSession({ cwd, mcpServers: [] } as any).then((x) => x.sessionId)
+        const input = { command: "echo hi" }
+
+        controller.push(
+          toolEvent(sessionA, cwd, {
+            callID: "same",
+            tool: "bash",
+            status: "running",
+            input,
+            metadata: { output: "a_out" },
+          }),
+        )
+        controller.push(
+          toolEvent(sessionB, cwd, {
+            callID: "same",
+            tool: "bash",
+            status: "running",
+            input,
+            metadata: { output: "b_out" },
+          }),
+        )
+        await new Promise((r) => setTimeout(r, 20))
+
+        const textsA = sessionUpdates
+          .filter((u) => u.sessionId === sessionA && isToolCallUpdate(u.update))
+          .map((u) => inProgressText(u.update) ?? "")
+          .join("|")
+        const textsB = sessionUpdates
+          .filter((u) => u.sessionId === sessionB && isToolCallUpdate(u.update))
+          .map((u) => inProgressText(u.update) ?? "")
+          .join("|")
+        expect(textsA).toContain("a_out")
+        expect(textsB).toContain("b_out")
+        expect(textsA).not.toContain("b_out")
+        expect(textsB).not.toContain("a_out")
+        stop()
+      },
+    })
+  })
+
+  test("running tool_call_update carries rawInput and title so clients persist them", async () => {
+    await using tmp = await tmpdir()
+    await WithInstance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const { agent, controller, sessionUpdates, stop } = createFakeAgent()
+        const cwd = "/tmp/opencode-acp-test"
+        const sessionId = await agent.newSession({ cwd, mcpServers: [] } as any).then((x) => x.sessionId)
+        const input = { command: "echo hi", description: "say hi" }
+
+        controller.push(
+          toolEvent(sessionId, cwd, {
+            callID: "call_1",
+            tool: "bash",
+            status: "running",
+            input,
+            metadata: { output: "hi" },
+          }),
+        )
+        await new Promise((r) => setTimeout(r, 20))
+
+        const running = sessionUpdates
+          .filter((u) => u.sessionId === sessionId)
+          .map((u) => u.update)
+          .find((u) => u.sessionUpdate === "tool_call_update" && u.status === "in_progress")
+        expect(running).toBeDefined()
+        expect((running as any).title).toBe("say hi")
+        expect((running as any).kind).toBeDefined()
+        expect((running as any).rawInput).toEqual({ ...input, cwd })
+        stop()
+      },
+    })
+  })
+
+  test("cancel() clears streaming state for the session", async () => {
+    await using tmp = await tmpdir()
+    await WithInstance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const { agent, controller, stop, sdk } = createFakeAgent()
+        sdk.session.abort = async () => ({ data: true })
+        const cwd = "/tmp/opencode-acp-test"
+        const sessionId = await agent.newSession({ cwd, mcpServers: [] } as any).then((x) => x.sessionId)
+
+        controller.push(
+          toolEvent(sessionId, cwd, {
+            callID: "call_1",
+            tool: "bash",
+            status: "running",
+            input: { command: "loop" },
+            metadata: { output: "line1" },
+          }),
+        )
+        await new Promise((r) => setTimeout(r, 20))
+
+        const shellMap: Map<string, Map<string, string>> = (agent as any).shellSnapshots
+        const toolMap: Map<string, Set<string>> = (agent as any).toolStarts
+        expect(shellMap.get(sessionId)?.has("call_1")).toBe(true)
+        expect(toolMap.get(sessionId)?.has("call_1")).toBe(true)
+
+        await agent.cancel({ sessionId } as any)
+
+        expect(shellMap.get(sessionId)).toBeUndefined()
+        expect(toolMap.get(sessionId)).toBeUndefined()
         stop()
       },
     })

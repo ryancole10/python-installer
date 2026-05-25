@@ -21,15 +21,15 @@ import {
   type ResumeSessionRequest,
   type ResumeSessionResponse,
   type Role,
-  type SessionInfo,
-  type SetSessionModelRequest,
   type SessionConfigOption,
+  type SessionInfo,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
+  type SetSessionModelRequest,
   type SetSessionModeRequest,
   type SetSessionModeResponse,
   type ToolCallContent,
-  type ToolKind,
+  type ToolCallStatus,
   type Usage,
 } from "@agentclientprotocol/sdk"
 
@@ -50,6 +50,7 @@ import { LoadAPIKeyError } from "ai"
 import type { AssistantMessage, Event, OpencodeClient, SessionMessageResponse, ToolPart } from "@opencode-ai/sdk/v2"
 import { applyPatch } from "diff"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { fenceWith, permissionDisplayInfo, toolCallFromPart, toolResultFromPart } from "./tool-format"
 import { ShellID } from "@/tool/shell/id"
 
 type ModeOption = { id: string; name: string; description?: string }
@@ -57,6 +58,15 @@ type ModelOption = { modelId: string; name: string }
 const decodeTodos = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Array(Todo.Info)))
 
 const DEFAULT_VARIANT_VALUE = "default"
+
+type PartStatus = ToolPart["state"]["status"]
+
+const TOOL_STATUS_MAP = {
+  pending: "pending",
+  running: "in_progress",
+  completed: "completed",
+  error: "failed",
+} as const satisfies Record<PartStatus, ToolCallStatus>
 
 const log = Log.create({ service: "acp-agent" })
 
@@ -144,9 +154,43 @@ export class Agent implements ACPAgent {
   private sessionManager: ACPSessionManager
   private eventAbort = new AbortController()
   private eventStarted = false
-  private shellSnapshots = new Map<string, string>()
-  private toolStarts = new Set<string>()
+  private shellSnapshots = new Map<string, Map<string, string>>()
+  private toolStarts = new Map<string, Set<string>>()
   private permissionQueues = new Map<string, Promise<void>>()
+
+  private markToolStarted(sessionID: string, callID: string): boolean {
+    let set = this.toolStarts.get(sessionID)
+    if (set?.has(callID)) return true
+    if (!set) {
+      set = new Set()
+      this.toolStarts.set(sessionID, set)
+    }
+    set.add(callID)
+    return false
+  }
+
+  private clearToolCall(sessionID: string, callID: string) {
+    this.toolStarts.get(sessionID)?.delete(callID)
+    this.shellSnapshots.get(sessionID)?.delete(callID)
+  }
+
+  private getShellSnapshot(sessionID: string, callID: string) {
+    return this.shellSnapshots.get(sessionID)?.get(callID)
+  }
+
+  private setShellSnapshot(sessionID: string, callID: string, hash: string) {
+    let map = this.shellSnapshots.get(sessionID)
+    if (!map) {
+      map = new Map()
+      this.shellSnapshots.set(sessionID, map)
+    }
+    map.set(callID, hash)
+  }
+
+  private clearSession(sessionID: string) {
+    this.toolStarts.delete(sessionID)
+    this.shellSnapshots.delete(sessionID)
+  }
   private permissionOptions: PermissionOption[] = [
     { optionId: "once", kind: "allow_once", name: "Allow once" },
     { optionId: "always", kind: "allow_always", name: "Always allow" },
@@ -199,16 +243,17 @@ export class Agent implements ACPAgent {
           .then(async () => {
             const directory = session.cwd
 
+            const permissionInfo = permissionDisplayInfo(permission.permission, permission.metadata ?? {}, session.cwd)
             const res = await this.connection
               .requestPermission({
                 sessionId: permission.sessionID,
                 toolCall: {
                   toolCallId: permission.tool?.callID ?? permission.id,
                   status: "pending",
-                  title: permission.permission,
-                  rawInput: permission.metadata,
-                  kind: toToolKind(permission.permission),
-                  locations: toLocations(permission.permission, permission.metadata),
+                  title: permissionInfo.title,
+                  rawInput: permissionInfo.rawInput,
+                  kind: permissionInfo.kind,
+                  locations: permissionInfo.locations,
                 },
                 options: this.permissionOptions,
               })
@@ -279,48 +324,19 @@ export class Agent implements ACPAgent {
         const sessionId = session.id
 
         if (part.type === "tool") {
-          await this.toolStart(sessionId, part)
+          await this.toolStart(sessionId, part, session.cwd)
+
+          if (part.state.status === "pending") {
+            this.shellSnapshots.get(sessionId)?.delete(part.callID)
+            return
+          }
+
+          const info = toolCallFromPart(part.tool, part.state.input, session.cwd)
+          const title = ("title" in part.state && part.state.title) || info.title
 
           switch (part.state.status) {
-            case "pending":
-              this.shellSnapshots.delete(part.callID)
-              return
-
-            case "running":
-              const output = this.shellOutput(part)
-              const content: ToolCallContent[] = []
-              if (output) {
-                const hash = Hash.fast(output)
-                if (part.tool === ShellID.ToolID) {
-                  if (this.shellSnapshots.get(part.callID) === hash) {
-                    await this.connection
-                      .sessionUpdate({
-                        sessionId,
-                        update: {
-                          sessionUpdate: "tool_call_update",
-                          toolCallId: part.callID,
-                          status: "in_progress",
-                          kind: toToolKind(part.tool),
-                          title: part.tool,
-                          locations: toLocations(part.tool, part.state.input),
-                          rawInput: part.state.input,
-                        },
-                      })
-                      .catch((error) => {
-                        log.error("failed to send tool in_progress to ACP", { error })
-                      })
-                    return
-                  }
-                  this.shellSnapshots.set(part.callID, hash)
-                }
-                content.push({
-                  type: "content",
-                  content: {
-                    type: "text",
-                    text: output,
-                  },
-                })
-              }
+            case "running": {
+              const content = this.runningContent(sessionId, part)
               await this.connection
                 .sessionUpdate({
                   sessionId,
@@ -328,10 +344,10 @@ export class Agent implements ACPAgent {
                     sessionUpdate: "tool_call_update",
                     toolCallId: part.callID,
                     status: "in_progress",
-                    kind: toToolKind(part.tool),
-                    title: part.tool,
-                    locations: toLocations(part.tool, part.state.input),
-                    rawInput: part.state.input,
+                    kind: info.kind,
+                    title,
+                    locations: info.locations,
+                    rawInput: info.rawInput,
                     ...(content.length > 0 && { content }),
                   },
                 })
@@ -339,12 +355,14 @@ export class Agent implements ACPAgent {
                   log.error("failed to send tool in_progress to ACP", { error })
                 })
               return
+            }
 
             case "completed": {
-              this.toolStarts.delete(part.callID)
-              this.shellSnapshots.delete(part.callID)
-              const kind = toToolKind(part.tool)
-              const content = completedToolContent(part, kind)
+              this.clearToolCall(sessionId, part.callID)
+              const result = toolResultFromPart(part.tool, part.state.input, part.state.output, false, session.cwd, {
+                metadata: part.state.metadata,
+                attachments: part.state.attachments,
+              })
 
               if (part.tool === "todowrite") {
                 const parsedTodos = decodeTodos(part.state.output)
@@ -380,11 +398,12 @@ export class Agent implements ACPAgent {
                     sessionUpdate: "tool_call_update",
                     toolCallId: part.callID,
                     status: "completed",
-                    kind,
-                    content,
-                    title: part.state.title,
-                    rawInput: part.state.input,
-                    rawOutput: completedToolRawOutput(part),
+                    title,
+                    kind: info.kind,
+                    locations: info.locations,
+                    rawInput: info.rawInput,
+                    content: result.content,
+                    rawOutput: result.rawOutput,
                   },
                 })
                 .catch((error) => {
@@ -392,9 +411,10 @@ export class Agent implements ACPAgent {
                 })
               return
             }
-            case "error":
-              this.toolStarts.delete(part.callID)
-              this.shellSnapshots.delete(part.callID)
+            case "error": {
+              this.clearToolCall(sessionId, part.callID)
+              const result = toolResultFromPart(part.tool, part.state.input, part.state.error, true, session.cwd)
+
               await this.connection
                 .sessionUpdate({
                   sessionId,
@@ -402,28 +422,19 @@ export class Agent implements ACPAgent {
                     sessionUpdate: "tool_call_update",
                     toolCallId: part.callID,
                     status: "failed",
-                    kind: toToolKind(part.tool),
-                    title: part.tool,
-                    rawInput: part.state.input,
-                    content: [
-                      {
-                        type: "content",
-                        content: {
-                          type: "text",
-                          text: part.state.error,
-                        },
-                      },
-                    ],
-                    rawOutput: {
-                      error: part.state.error,
-                      metadata: part.state.metadata,
-                    },
+                    title,
+                    kind: info.kind,
+                    locations: info.locations,
+                    rawInput: info.rawInput,
+                    content: result.content,
+                    rawOutput: result.rawOutput,
                   },
                 })
                 .catch((error) => {
                   log.error("failed to send tool error to ACP", { error })
                 })
               return
+            }
           }
         }
 
@@ -786,26 +797,23 @@ export class Agent implements ACPAgent {
     log.debug("process message", message)
     if (message.info.role !== "assistant" && message.info.role !== "user") return
     const sessionId = message.info.sessionID
+    const cwd =
+      (message.info.role === "assistant" ? message.info.path?.cwd : undefined) ??
+      this.sessionManager.tryGet(sessionId)?.cwd ??
+      process.cwd()
 
     for (const part of message.parts) {
       if (part.type === "tool") {
-        await this.toolStart(sessionId, part)
+        await this.toolStart(sessionId, part, cwd)
+        if (part.state.status === "pending") {
+          this.shellSnapshots.get(sessionId)?.delete(part.callID)
+          continue
+        }
+        const info = toolCallFromPart(part.tool, part.state.input, cwd)
+        const title = ("title" in part.state && part.state.title) || info.title
         switch (part.state.status) {
-          case "pending":
-            this.shellSnapshots.delete(part.callID)
-            break
-          case "running":
-            const output = this.shellOutput(part)
-            const runningContent: ToolCallContent[] = []
-            if (output) {
-              runningContent.push({
-                type: "content",
-                content: {
-                  type: "text",
-                  text: output,
-                },
-              })
-            }
+          case "running": {
+            const runningContent = this.runningContent(sessionId, part)
             await this.connection
               .sessionUpdate({
                 sessionId,
@@ -813,10 +821,10 @@ export class Agent implements ACPAgent {
                   sessionUpdate: "tool_call_update",
                   toolCallId: part.callID,
                   status: "in_progress",
-                  kind: toToolKind(part.tool),
-                  title: part.tool,
-                  locations: toLocations(part.tool, part.state.input),
-                  rawInput: part.state.input,
+                  kind: info.kind,
+                  title,
+                  locations: info.locations,
+                  rawInput: info.rawInput,
                   ...(runningContent.length > 0 && { content: runningContent }),
                 },
               })
@@ -824,11 +832,13 @@ export class Agent implements ACPAgent {
                 log.error("failed to send tool in_progress to ACP", { error: err })
               })
             break
-          case "completed":
-            this.toolStarts.delete(part.callID)
-            this.shellSnapshots.delete(part.callID)
-            const kind = toToolKind(part.tool)
-            const content = completedToolContent(part, kind)
+          }
+          case "completed": {
+            this.clearToolCall(sessionId, part.callID)
+            const result = toolResultFromPart(part.tool, part.state.input, part.state.output, false, cwd, {
+              metadata: part.state.metadata,
+              attachments: part.state.attachments,
+            })
 
             if (part.tool === "todowrite") {
               const parsedTodos = decodeTodos(part.state.output)
@@ -864,20 +874,23 @@ export class Agent implements ACPAgent {
                   sessionUpdate: "tool_call_update",
                   toolCallId: part.callID,
                   status: "completed",
-                  kind,
-                  content,
-                  title: part.state.title,
-                  rawInput: part.state.input,
-                  rawOutput: completedToolRawOutput(part),
+                  title,
+                  kind: info.kind,
+                  locations: info.locations,
+                  rawInput: info.rawInput,
+                  content: result.content,
+                  rawOutput: result.rawOutput,
                 },
               })
               .catch((err) => {
                 log.error("failed to send tool completed to ACP", { error: err })
               })
             break
-          case "error":
-            this.toolStarts.delete(part.callID)
-            this.shellSnapshots.delete(part.callID)
+          }
+          case "error": {
+            this.clearToolCall(sessionId, part.callID)
+            const result = toolResultFromPart(part.tool, part.state.input, part.state.error, true, cwd)
+
             await this.connection
               .sessionUpdate({
                 sessionId,
@@ -885,28 +898,19 @@ export class Agent implements ACPAgent {
                   sessionUpdate: "tool_call_update",
                   toolCallId: part.callID,
                   status: "failed",
-                  kind: toToolKind(part.tool),
-                  title: part.tool,
-                  rawInput: part.state.input,
-                  content: [
-                    {
-                      type: "content",
-                      content: {
-                        type: "text",
-                        text: part.state.error,
-                      },
-                    },
-                  ],
-                  rawOutput: {
-                    error: part.state.error,
-                    metadata: part.state.metadata,
-                  },
+                  title,
+                  kind: info.kind,
+                  locations: info.locations,
+                  rawInput: info.rawInput,
+                  content: result.content,
+                  rawOutput: result.rawOutput,
                 },
               })
               .catch((err) => {
                 log.error("failed to send tool error to ACP", { error: err })
               })
             break
+          }
         }
       } else if (part.type === "text") {
         if (part.text) {
@@ -1039,24 +1043,37 @@ export class Agent implements ACPAgent {
     return output
   }
 
-  private async toolStart(sessionId: string, part: ToolPart) {
-    if (this.toolStarts.has(part.callID)) return
-    this.toolStarts.add(part.callID)
+  private runningContent(sessionId: string, part: ToolPart): ToolCallContent[] {
+    const output = this.shellOutput(part)
+    if (!output) return []
+    if (part.tool === ShellID.ToolID) {
+      const hash = Hash.fast(output)
+      const changed = this.getShellSnapshot(sessionId, part.callID) !== hash
+      this.setShellSnapshot(sessionId, part.callID, hash)
+      if (!changed) return []
+      return [{ type: "content", content: { type: "text", text: fenceWith(output, "sh") } }]
+    }
+    return [{ type: "content", content: { type: "text", text: output } }]
+  }
+
+  private async toolStart(sessionId: string, part: ToolPart, cwd: string) {
+    if (this.markToolStarted(sessionId, part.callID)) return
+    const info = toolCallFromPart(part.tool, part.state.input, cwd)
     await this.connection
       .sessionUpdate({
         sessionId,
         update: {
           sessionUpdate: "tool_call",
           toolCallId: part.callID,
-          title: part.tool,
-          kind: toToolKind(part.tool),
-          status: "pending",
-          locations: [],
-          rawInput: {},
+          title: info.title,
+          kind: info.kind,
+          status: TOOL_STATUS_MAP[part.state.status],
+          locations: info.locations,
+          rawInput: info.rawInput,
         },
       })
       .catch((error) => {
-        log.error("failed to send tool pending to ACP", { error })
+        log.error("failed to send tool_call to ACP", { error })
       })
   }
 
@@ -1434,8 +1451,8 @@ export class Agent implements ACPAgent {
       const response = await this.sdk.session.prompt({
         sessionID,
         model: {
-          providerID: model.providerID,
-          modelID: model.modelID,
+          providerID: ProviderID.make(model.providerID),
+          modelID: ModelID.make(model.modelID),
         },
         variant: this.sessionManager.getVariant(sessionID),
         parts,
@@ -1482,8 +1499,8 @@ export class Agent implements ACPAgent {
           {
             sessionID,
             directory,
-            providerID: model.providerID,
-            modelID: model.modelID,
+            providerID: ProviderID.make(model.providerID),
+            modelID: ModelID.make(model.modelID),
           },
           { throwOnError: true },
         )
@@ -1500,13 +1517,17 @@ export class Agent implements ACPAgent {
 
   async cancel(params: CancelNotification) {
     const session = this.sessionManager.get(params.sessionId)
-    await this.config.sdk.session.abort(
-      {
-        sessionID: params.sessionId,
-        directory: session.cwd,
-      },
-      { throwOnError: true },
-    )
+    try {
+      await this.config.sdk.session.abort(
+        {
+          sessionID: params.sessionId,
+          directory: session.cwd,
+        },
+        { throwOnError: true },
+      )
+    } finally {
+      this.clearSession(params.sessionId)
+    }
   }
 
   private async loadSessionMessages(directory: string, sessionId: string, limit?: number) {
@@ -1541,123 +1562,6 @@ export class Agent implements ACPAgent {
   }
 }
 
-function toToolKind(toolName: string): ToolKind {
-  const tool = toolName.toLocaleLowerCase()
-
-  switch (tool) {
-    case ShellID.ToolID:
-      return "execute"
-
-    case "webfetch":
-      return "fetch"
-
-    case "edit":
-    case "patch":
-    case "write":
-      return "edit"
-
-    case "grep":
-    case "glob":
-    case "repo_clone":
-    case "repo_overview":
-    case "context7_resolve_library_id":
-    case "context7_get_library_docs":
-      return "search"
-
-    case "read":
-      return "read"
-
-    default:
-      return "other"
-  }
-}
-
-function toLocations(toolName: string, input: Record<string, any>): { path: string }[] {
-  const tool = toolName.toLocaleLowerCase()
-
-  switch (tool) {
-    case "read":
-    case "edit":
-    case "write":
-      return input["filePath"] ? [{ path: input["filePath"] }] : []
-    case "glob":
-    case "grep":
-      return input["path"] ? [{ path: input["path"] }] : []
-    case "repo_clone":
-      return input["path"] ? [{ path: input["path"] }] : []
-    case "repo_overview":
-      return input["path"] ? [{ path: input["path"] }] : []
-    case ShellID.ToolID:
-      return []
-    default:
-      return []
-  }
-}
-
-function completedToolContent(part: ToolPart, kind: ToolKind): ToolCallContent[] {
-  if (part.state.status !== "completed") return []
-
-  const content: ToolCallContent[] = [
-    {
-      type: "content",
-      content: {
-        type: "text",
-        text: part.state.output,
-      },
-    },
-  ]
-
-  if (kind === "edit") {
-    const input = part.state.input
-    const filePath = typeof input["filePath"] === "string" ? input["filePath"] : ""
-    const oldText = typeof input["oldString"] === "string" ? input["oldString"] : ""
-    const newText =
-      typeof input["newString"] === "string"
-        ? input["newString"]
-        : typeof input["content"] === "string"
-          ? input["content"]
-          : ""
-    content.push({
-      type: "diff",
-      path: filePath,
-      oldText,
-      newText,
-    })
-  }
-
-  content.push(...imageContents(part.state.attachments ?? []))
-  return content
-}
-
-function completedToolRawOutput(part: ToolPart) {
-  if (part.state.status !== "completed") return {}
-  return {
-    output: part.state.output,
-    metadata: part.state.metadata,
-    ...(part.state.attachments?.length ? { attachments: part.state.attachments } : {}),
-  }
-}
-
-function imageContents(attachments: Array<{ mime: string; url: string }>): ToolCallContent[] {
-  return attachments.flatMap((attachment): ToolCallContent[] => {
-    const match = attachment.url.match(/^data:([^;,]+)(?:;[^,]*)*;base64,(.*)$/)
-    const mime = match?.[1] ?? attachment.mime
-    if (!mime.startsWith("image/")) return []
-    const data = match?.[2]
-    if (data === undefined) return []
-    return [
-      {
-        type: "content" as const,
-        content: {
-          type: "image" as const,
-          mimeType: mime,
-          data,
-        },
-      },
-    ]
-  })
-}
-
 async function defaultModel(config: ACPConfig, cwd?: string): Promise<{ providerID: ProviderID; modelID: ModelID }> {
   const sdk = config.sdk
   const configured = config.defaultModel
@@ -1670,7 +1574,11 @@ async function defaultModel(config: ACPConfig, cwd?: string): Promise<{ provider
     .then((resp) => {
       const cfg = resp.data
       if (!cfg || !cfg.model) return undefined
-      return Provider.parseModel(cfg.model)
+      const parsed = Provider.parseModel(cfg.model)
+      return {
+        providerID: ProviderID.make(parsed.providerID),
+        modelID: ModelID.make(parsed.modelID),
+      }
     })
     .catch((error) => {
       log.error("failed to load user config for default model", { error })
