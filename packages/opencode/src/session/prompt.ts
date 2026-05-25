@@ -1319,7 +1319,9 @@ export const layer = Layer.effect(
             continue
           }
 
+          const hasCompactionTask = tasks.some((t) => t.type === "compaction")
           if (
+            !hasCompactionTask &&
             lastFinished &&
             lastFinished.summary !== true &&
             (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model }))
