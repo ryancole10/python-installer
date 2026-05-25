@@ -63,3 +63,4 @@ await $`bun prettier --write src/v2`
 await $`rm -rf dist`
 await $`bun tsc`
 await $`rm openapi.json`
+console.info("opencode sdk js build complete")
