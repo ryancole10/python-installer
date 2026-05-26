@@ -11,6 +11,9 @@ import * as Log from "@opencode-ai/core/util/log"
 import { Wildcard } from "@opencode-ai/core/util/wildcard"
 import { Deferred, Effect, Layer, Schema, Context } from "effect"
 import os from "os"
+
+import path from "path"
+
 import { PermissionV2 } from "@opencode-ai/core/permission"
 import { PermissionID } from "./schema"
 
@@ -135,8 +138,14 @@ interface State {
   approved: Rule[]
 }
 
-export function evaluate(permission: string, pattern: string, ...rulesets: Ruleset[]): Rule {
+
+export function evaluate(permission: string, pattern: string | string[], ...rulesets: Ruleset[]): Rule {
   return PermissionV2.evaluate(permission, pattern, ...rulesets)
+}
+
+function candidatesForPattern(permission: string, pattern: string, worktree: string) {
+  if ((permission !== "read" && permission !== "edit") || path.isAbsolute(pattern)) return pattern
+  return [pattern, path.resolve(worktree, pattern)]
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Permission") {}
@@ -170,11 +179,12 @@ export const layer = Layer.effect(
 
     const ask = Effect.fn("Permission.ask")(function* (input: AskInput) {
       const { approved, pending } = yield* InstanceState.get(state)
+      const { worktree } = yield* InstanceState.context
       const { ruleset, ...request } = input
       let needsAsk = false
 
       for (const pattern of request.patterns) {
-        const rule = evaluate(request.permission, pattern, ruleset, approved)
+        const rule = evaluate(request.permission, candidatesForPattern(request.permission, pattern, worktree), ruleset, approved)
         log.info("evaluated", { permission: request.permission, pattern, action: rule })
         if (rule.action === "deny") {
           return yield* new DeniedError({
@@ -212,6 +222,7 @@ export const layer = Layer.effect(
 
     const reply = Effect.fn("Permission.reply")(function* (input: ReplyInput) {
       const { approved, pending } = yield* InstanceState.get(state)
+      const { worktree } = yield* InstanceState.context
       const existing = pending.get(input.requestID)
       if (!existing) return yield* new NotFoundError({ requestID: input.requestID })
 
@@ -255,7 +266,9 @@ export const layer = Layer.effect(
       for (const [id, item] of pending.entries()) {
         if (item.info.sessionID !== existing.info.sessionID) continue
         const ok = item.info.patterns.every(
-          (pattern) => evaluate(item.info.permission, pattern, approved).action === "allow",
+          (pattern) =>
+            evaluate(item.info.permission, candidatesForPattern(item.info.permission, pattern, worktree), approved).action ===
+            "allow",
         )
         if (!ok) continue
         pending.delete(id)

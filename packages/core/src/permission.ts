@@ -18,11 +18,13 @@ export type Ruleset = typeof Ruleset.Type
 
 const EDIT_TOOLS = ["edit", "write", "apply_patch"]
 
-export function evaluate(permission: string, pattern: string, ...rulesets: Ruleset[]): Rule {
+export function evaluate(permission: string, pattern: string | string[], ...rulesets: Ruleset[]): Rule {
+  const candidates = Array.isArray(pattern) ? pattern : [pattern]
   return (
-    rulesets
-      .flat()
-      .findLast((rule) => Wildcard.match(permission, rule.permission) && Wildcard.match(pattern, rule.pattern)) ?? {
+    rulesets.flat().findLast(
+      (rule) =>
+        Wildcard.match(permission, rule.permission) && candidates.some((c) => Wildcard.match(c, rule.pattern)),
+    ) ?? {
       action: "ask",
       permission,
       pattern: "*",

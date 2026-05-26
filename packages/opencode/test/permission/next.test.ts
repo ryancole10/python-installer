@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test"
 import os from "os"
+import path from "path"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { Bus } from "../../src/bus"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -446,6 +447,36 @@ test("evaluate - merges multiple rulesets", () => {
   const approved: Permission.Ruleset = [{ permission: "bash", pattern: "rm", action: "deny" }]
   const result = Permission.evaluate("bash", "rm", config, approved)
   expect(result.action).toBe("deny")
+})
+
+test("evaluate - array of candidates: absolute pattern matches absolute candidate", () => {
+  const home = os.homedir()
+  const ruleset: Permission.Ruleset = [
+    { permission: "read", pattern: "*", action: "deny" },
+    { permission: "read", pattern: `${home}/.config/opencode/**`, action: "allow" },
+  ]
+  const relPath = "../../.config/opencode/opencode.jsonc"
+  const absPath = `${home}/.config/opencode/opencode.jsonc`
+  const result = Permission.evaluate("read", [relPath, absPath], ruleset)
+  expect(result.action).toBe("allow")
+})
+
+test("evaluate - array of candidates: relative pattern still matches relative candidate", () => {
+  const ruleset: Permission.Ruleset = [
+    { permission: "read", pattern: "*", action: "allow" },
+    { permission: "read", pattern: "src/secret.ts", action: "deny" },
+  ]
+  const result = Permission.evaluate("read", ["src/secret.ts", "/abs/project/src/secret.ts"], ruleset)
+  expect(result.action).toBe("deny")
+})
+
+test("evaluate - array of candidates: findLast config order respected across both candidates", () => {
+  const ruleset: Permission.Ruleset = [
+    { permission: "read", pattern: "*", action: "deny" },
+    { permission: "read", pattern: "src/ok.ts", action: "allow" },
+  ]
+  const result = Permission.evaluate("read", ["src/ok.ts", "/abs/project/src/ok.ts"], ruleset)
+  expect(result.action).toBe("allow")
 })
 
 // disabled tests
@@ -1154,6 +1185,53 @@ it.instance(
       expect(pending).toHaveLength(1)
       yield* store.reload({ directory: test.directory })
 
+      const exit = yield* Fiber.await(fiber)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(Permission.RejectedError)
+    }),
+  { git: true },
+)
+
+it.instance(
+  "ask - tilde/absolute rule matches worktree-relative path via candidate resolution",
+  () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const home = os.homedir()
+      const absPath = path.join(home, ".config/opencode/opencode.jsonc")
+      const relPath = path.relative(test.directory, absPath)
+
+      yield* ask({
+        sessionID: SessionID.make("session_tilde"),
+        permission: "read",
+        patterns: [relPath],
+        always: ["*"],
+        metadata: {},
+        ruleset: [
+          { permission: "read", pattern: "*", action: "deny" },
+          { permission: "read", pattern: `${home}/.config/opencode/**`, action: "allow" },
+        ],
+      })
+    }),
+  { git: true },
+)
+
+it.instance(
+  "ask - command permissions do not resolve relative patterns against the worktree",
+  () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const fiber = yield* ask({
+        sessionID: SessionID.make("session_command_absolute"),
+        permission: "bash",
+        patterns: ["ls"],
+        always: ["ls"],
+        metadata: {},
+        ruleset: [{ permission: "bash", pattern: path.join(test.directory, "ls"), action: "deny" }],
+      }).pipe(Effect.forkScoped)
+
+      expect(yield* waitForPending(1)).toHaveLength(1)
+      yield* rejectAll()
       const exit = yield* Fiber.await(fiber)
       expect(Exit.isFailure(exit)).toBe(true)
       if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(Permission.RejectedError)
