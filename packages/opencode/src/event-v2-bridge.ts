@@ -1,27 +1,15 @@
 // Temporary V2 bridge: core events are the publish path, but the rest of
-// opencode and the HTTP event stream still expect legacy bus/sync payloads.
+// opencode and the HTTP event stream still expect legacy bus payloads.
 // This layer goes away once consumers subscribe to core EventV2 directly.
 import { Bus as ProjectBus } from "@/bus"
 import { GlobalBus } from "@/bus/global"
 import { InstanceRef, WorkspaceRef } from "@/effect/instance-ref"
 import { InstanceStore } from "@/project/instance-store"
-import { SyncEvent } from "@/sync"
 import { EventV2 } from "@opencode-ai/core/event"
 import "@opencode-ai/core/account"
 import "@opencode-ai/core/catalog"
-import "@opencode-ai/core/session-event"
-import { Context, Effect, Layer, Option } from "effect"
-
-export function toSyncDefinition<D extends EventV2.Definition>(definition: D) {
-  const result = {
-    type: definition.type,
-    version: definition.version,
-    aggregate: definition.aggregate,
-    schema: definition.data,
-    properties: definition.data,
-  }
-  return result as SyncEvent.Definition<D["type"], D["data"], D["data"]>
-}
+import "@opencode-ai/core/session/event"
+import { Context, Effect, Layer, Option, Stream } from "effect"
 
 export class Service extends Context.Service<Service, EventV2.Interface>()("@opencode/EventV2Bridge") {}
 
@@ -30,7 +18,6 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const events = yield* EventV2.Service
     const bus = yield* ProjectBus.Service
-    const sync = yield* SyncEvent.Service
 
     const publishGlobal = (event: EventV2.Payload) =>
       Effect.sync(() => {
@@ -44,8 +31,8 @@ export const layer = Layer.effect(
         })
       })
 
-    const provideEventLocation = <E, R>(event: EventV2.Payload, effect: Effect.Effect<void, E, R>) => {
-      return Effect.gen(function* () {
+    const provideEventLocation = <E, R>(event: EventV2.Payload, effect: Effect.Effect<void, E, R>) =>
+      Effect.gen(function* () {
         const ctx = yield* InstanceRef
         if (ctx) return yield* effect
         const store = Option.getOrUndefined(yield* Effect.serviceOption(InstanceStore.Service))
@@ -58,32 +45,25 @@ export const layer = Layer.effect(
           }),
         )
       })
-    }
 
-    const unsubscribe = yield* events.sync((event) => {
-      const definition = EventV2.registry.get(event.type)
-      if (!definition) return Effect.void
-      const aggregateID = definition.aggregate
-        ? (event.data as Record<string, unknown>)[definition.aggregate]
-        : undefined
+    yield* events.all().pipe(
+      Stream.runForEach((event) => {
+        const definition = EventV2.registry.get(event.type)
+        if (!definition) return Effect.void
+        return provideEventLocation(
+          event,
+          bus.publish({ type: definition.type, properties: definition.data }, event.data, { id: event.id }),
+        )
+      }),
+      Effect.forkScoped,
+    )
 
-      if (definition.version !== undefined && typeof aggregateID === "string") {
-        return provideEventLocation(event, sync.run(toSyncDefinition(definition), event.data))
-      }
-
-      return provideEventLocation(
-        event,
-        bus.publish({ type: definition.type, properties: definition.data }, event.data, { id: event.id }),
-      )
-    })
-    yield* Effect.addFinalizer(() => unsubscribe)
     return Service.of(events)
   }),
 )
 
 export const defaultLayer = layer.pipe(
   Layer.provide(EventV2.defaultLayer),
-  Layer.provide(SyncEvent.defaultLayer),
   Layer.provide(ProjectBus.defaultLayer),
 )
 

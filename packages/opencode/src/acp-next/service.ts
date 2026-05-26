@@ -27,9 +27,10 @@ import * as ACPNextError from "./error"
 import { buildConfigOptions, parseModelSelection } from "./config-option"
 import { Directory } from "./directory"
 import { ACPNextSession } from "./session"
-import { ModelID, ProviderID } from "@/provider/schema"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { Provider } from "@/provider/provider"
 import type { Command } from "@/command"
+
 
 export const AuthMethodID = "opencode-login"
 
@@ -362,7 +363,7 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
   const commandsData = commandsResponse.data!
   const skills = skillsResponse.data!
   const providers = Object.fromEntries(providersData.providers.map((provider) => [provider.id, provider])) as Record<
-    ProviderID,
+    ProviderV2.ID,
     Provider.Info
   >
   const defaultModel = await defaultModelFromSdk(sdk, directory, providers)
@@ -399,7 +400,7 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
 async function defaultModelFromSdk(
   sdk: OpencodeClient,
   directory: string,
-  providers: Record<ProviderID, Provider.Info>,
+  providers: Record<ProviderV2.ID, Provider.Info>,
 ): Promise<Directory.DefaultModel | undefined> {
   const configured = await sdk.config
     .get({ directory }, { throwOnError: true })
@@ -410,7 +411,7 @@ async function defaultModelFromSdk(
   const lastUsed = await lastUsedModel(sdk, directory, providers)
   if (lastUsed) return lastUsed
 
-  const opencodeProvider = providers[ProviderID.make("opencode")]
+  const opencodeProvider = providers[ProviderV2.ID.make("opencode")]
   const opencodeModel = opencodeProvider ? Provider.sort(Object.values(opencodeProvider.models))[0] : undefined
   if (opencodeProvider && opencodeModel) return { providerID: opencodeProvider.id, modelID: opencodeModel.id }
 
@@ -422,7 +423,7 @@ async function defaultModelFromSdk(
 async function lastUsedModel(
   sdk: OpencodeClient,
   directory: string,
-  providers: Record<ProviderID, Provider.Info>,
+  providers: Record<ProviderV2.ID, Provider.Info>,
 ): Promise<Directory.DefaultModel | undefined> {
   const session = await sdk.session
     .list({ directory, roots: true, limit: 1 }, { throwOnError: true })
@@ -435,11 +436,11 @@ async function lastUsedModel(
     .then((response) => response.data?.findLast((message) => message.info.role === "user")?.info)
     .catch(() => undefined)
   if (lastUser?.role !== "user") return
-  if (!providers[ProviderID.make(lastUser.model.providerID)]?.models[ModelID.make(lastUser.model.modelID)]) return
+  if (!providers[ProviderV2.ID.make(lastUser.model.providerID)]?.models[ProviderV2.ModelID.make(lastUser.model.modelID)]) return
 
   return {
-    providerID: ProviderID.make(lastUser.model.providerID),
-    modelID: ModelID.make(lastUser.model.modelID),
+    providerID: ProviderV2.ID.make(lastUser.model.providerID),
+    modelID: ProviderV2.ModelID.make(lastUser.model.modelID),
   }
 }
 
@@ -447,7 +448,7 @@ function selectDefaultModel(snapshot: Directory.Snapshot) {
   if (snapshot.defaultModel) return snapshot.defaultModel
   const model = snapshot.modelOptions[0]
   if (model) return { providerID: model.providerID, modelID: model.modelID }
-  return { providerID: "unknown" as ProviderID, modelID: "unknown" as ModelID }
+  return { providerID: "unknown" as ProviderV2.ID, modelID: "unknown" as ProviderV2.ModelID }
 }
 
 function selectVariant(snapshot: Directory.Snapshot, model: Directory.DefaultModel) {
@@ -469,8 +470,8 @@ function configOptions(snapshot: Directory.Snapshot, session: ConfigState) {
 
 function parseSelectedModel(snapshot: Directory.Snapshot, modelId: string) {
   const selected = parseModelSelection(modelId, Object.values(snapshot.providers))
-  const provider = snapshot.providers[ProviderID.make(selected.model.providerID)]
-  const model = provider?.models[ModelID.make(selected.model.modelID)]
+  const provider = snapshot.providers[ProviderV2.ID.make(selected.model.providerID)]
+  const model = provider?.models[ProviderV2.ModelID.make(selected.model.modelID)]
   if (!model) {
     return Effect.fail(
       new ACPNextError.InvalidModelError({
@@ -588,7 +589,7 @@ function restoreFromMessages(messages: readonly MessageInfo[]) {
   )
   if (user?.model?.providerID && user.model.modelID) {
     return {
-      model: { providerID: user.model.providerID as ProviderID, modelID: user.model.modelID as ModelID },
+      model: { providerID: user.model.providerID as ProviderV2.ID, modelID: user.model.modelID as ProviderV2.ModelID },
       variant: user.model.variant,
       modeId: user.agent,
     }
@@ -597,7 +598,7 @@ function restoreFromMessages(messages: readonly MessageInfo[]) {
   const assistant = messages.findLast((message) => message.providerID && message.modelID)
   if (assistant?.providerID && assistant.modelID) {
     return {
-      model: { providerID: assistant.providerID as ProviderID, modelID: assistant.modelID as ModelID },
+      model: { providerID: assistant.providerID as ProviderV2.ID, modelID: assistant.modelID as ProviderV2.ModelID },
       variant: assistant.variant,
       modeId: assistant.mode ?? assistant.agent,
     }

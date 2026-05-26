@@ -3,14 +3,14 @@ import type { McpServer } from "@agentclientprotocol/sdk"
 import { Effect } from "effect"
 import * as ACPNextError from "@/acp-next/error"
 import * as ACPNextSession from "@/acp-next/session"
-import { ModelID, ProviderID } from "@/provider/schema"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { testEffect } from "../lib/effect"
 
 const sessionTest = testEffect(ACPNextSession.defaultLayer)
 
 const model = (providerID: string, modelID: string): ACPNextSession.SelectedModel => ({
-  providerID: ProviderID.make(providerID),
-  modelID: ModelID.make(modelID),
+  providerID: ProviderV2.ID.make(providerID),
+  modelID: ProviderV2.ModelID.make(modelID),
 })
 
 const mcpServer: McpServer = {

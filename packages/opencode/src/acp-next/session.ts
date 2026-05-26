@@ -1,11 +1,12 @@
 import type { McpServer } from "@agentclientprotocol/sdk"
 import { Context, Effect, Layer, Ref } from "effect"
-import type { ModelID, ProviderID } from "../provider/schema"
+import type { ProviderV2 } from "@opencode-ai/core/provider"
 import * as ACPNextError from "./error"
 
+
 export type SelectedModel = {
-  providerID: ProviderID
-  modelID: ModelID
+  providerID: ProviderV2.ID
+  modelID: ProviderV2.ModelID
 }
 
 export type KnownMessagePartMetadata = {

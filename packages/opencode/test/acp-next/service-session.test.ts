@@ -11,13 +11,13 @@ import type { OpencodeClient } from "@opencode-ai/sdk/v2"
 import { Effect } from "effect"
 import * as ACPNextService from "@/acp-next/service"
 import * as ACPNextError from "@/acp-next/error"
-import { ModelID, ProviderID } from "@/provider/schema"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import type { Provider } from "@/provider/provider"
 
-const providerID = ProviderID.make("test")
-const modelID = ModelID.make("test-model")
-const configuredModelID = ModelID.make("configured-model")
-const secondModelID = ModelID.make("second-model")
+const providerID = ProviderV2.ID.make("test")
+const modelID = ProviderV2.ModelID.make("test-model")
+const configuredModelID = ProviderV2.ModelID.make("configured-model")
+const secondModelID = ProviderV2.ModelID.make("second-model")
 
 const provider: Provider.Info = {
   id: providerID,

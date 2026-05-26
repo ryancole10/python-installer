@@ -1,21 +1,23 @@
 import { afterEach, describe, expect } from "bun:test"
+import { SessionLegacy } from "@opencode-ai/core/session/legacy"
 import { Effect } from "effect"
 import { Server } from "../../src/server/server"
 import { Session as SessionNs } from "@/session/session"
 import { MessageV2 } from "../../src/session/message-v2"
-import { ModelID, ProviderID } from "../../src/provider/schema"
+
 import { MessageID, PartID, type SessionID } from "../../src/session/schema"
 import * as Log from "@opencode-ai/core/util/log"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 
 void Log.init({ print: false })
 
 const it = testEffect(SessionNs.defaultLayer)
 
 const model = {
-  providerID: ProviderID.make("test"),
-  modelID: ModelID.make("test"),
+  providerID: ProviderV2.ID.make("test"),
+  modelID: ProviderV2.ModelID.make("test"),
 }
 
 afterEach(async () => {
@@ -62,14 +64,14 @@ const fill = Effect.fn("SessionMessagesTest.fill")(function* (
           agent: "test",
           model,
           tools: {},
-        } satisfies MessageV2.User)
+        } satisfies SessionLegacy.User)
         yield* session.updatePart({
           id: PartID.ascending(),
           sessionID,
           messageID: id,
           type: "text",
           text: `m${i}`,
-        } satisfies MessageV2.TextPart)
+        } satisfies SessionLegacy.TextPart)
         return id
       }),
   )
@@ -93,7 +95,7 @@ describe("session messages endpoint", () => {
 
         const a = yield* request(`/session/${session.id}/message?limit=2`)
         expect(a.status).toBe(200)
-        const aBody = yield* json<MessageV2.WithParts[]>(a)
+        const aBody = yield* json<SessionLegacy.WithParts[]>(a)
         expect(aBody.map((item) => item.info.id)).toEqual(ids.slice(-2))
         const cursor = a.headers.get("x-next-cursor")
         expect(cursor).toBeTruthy()
@@ -101,7 +103,7 @@ describe("session messages endpoint", () => {
 
         const b = yield* request(`/session/${session.id}/message?limit=2&before=${encodeURIComponent(cursor!)}`)
         expect(b.status).toBe(200)
-        const bBody = yield* json<MessageV2.WithParts[]>(b)
+        const bBody = yield* json<SessionLegacy.WithParts[]>(b)
         expect(bBody.map((item) => item.info.id)).toEqual(ids.slice(-4, -2))
       }),
     ),
@@ -117,7 +119,7 @@ describe("session messages endpoint", () => {
 
         const res = yield* request(`/session/${session.id}/message`)
         expect(res.status).toBe(200)
-        const body = yield* json<MessageV2.WithParts[]>(res)
+        const body = yield* json<SessionLegacy.WithParts[]>(res)
         expect(body.map((item) => item.info.id)).toEqual(ids)
       }),
     ),
@@ -149,7 +151,7 @@ describe("session messages endpoint", () => {
 
         const res = yield* request(`/session/${session.id}/message?limit=510`)
         expect(res.status).toBe(200)
-        const body = yield* json<MessageV2.WithParts[]>(res)
+        const body = yield* json<SessionLegacy.WithParts[]>(res)
         expect(body).toHaveLength(510)
       }),
     ),
