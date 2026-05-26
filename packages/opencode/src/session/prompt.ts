@@ -1617,6 +1617,7 @@ export const layer = Layer.effect(
         agent: userAgent,
         parts,
         variant: input.variant,
+        noReply: cmd.noReply ?? false,
       })
       yield* bus.publish(Command.Event.Executed, {
         name: input.command,
